@@ -1,5 +1,7 @@
 # Ubuntu ROS2 + 真实视觉双链路验收
 
+> 历史记录：下文记录的是此前导航 USB + 视觉 USART 方案。本次已切换为单 USB/ROS2 桥接；当前验收参照 `navigation/README.md` 的“当前 USB 方案”。
+
 日期：2026-10-13。已拉取 GitHub `b98e36f`，读取 Windows 双链路实测记录。
 继续使用 Windows 已烧录的 C 板固件，本次没有修改或重新烧录固件。
 
@@ -57,18 +59,11 @@ export ROS_LOG_DIR=/tmp/sentry-ros-logs
 
 # 仅 ROS2 + C 板
 python3 navigation/tests/ros_bridge_board_check.py \
-  --usb /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_306F35813034-if00 \
+  --usb /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_305F35873034-if00 \
   --send-test
-
-# 加入真实相机视觉；先在镜头前放蓝色亮灯装甲板
-python3 navigation/tests/ros_bridge_board_check.py \
-  --usb /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_306F35813034-if00 \
-  --send-test --vision-config auto-aim/configs/sentry_step1.yaml
 ```
 
-脚本自动启动和结束程序，使用独立 bench 话题，速度为 (0.2,-0.1,0.3)。
-它拒绝 auto_fire 非 false 的视觉配置。TRACKING snapshots 为 0 时，仅代表链路通过，不能说目标跟踪通过。
-脚本已修正 ros2 run 包装进程退出可能残留桥接子进程的问题，向整个子进程组发送 SIGINT。
+脚本自动启动和结束桥接，使用独立 bench 话题；速度、角度和开火请求全部为零。当前脚本验证正式 `0x01` 下行发送和 `0x02` IMU 上行，不验证相机识别或瞄准算法；下行解析状态需通过调试器读取电控现有接收结构确认。
 
 如果 navigation/install 不存在，先在仓库根目录构建：
 

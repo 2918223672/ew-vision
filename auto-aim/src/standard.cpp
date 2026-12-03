@@ -2,7 +2,7 @@
 #include <opencv2/opencv.hpp>
 
 #include "io/camera.hpp"
-#include "io/cboard.hpp"
+#include "io/ros_cboard.hpp"
 #include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/shooter.hpp"
 #include "tasks/auto_aim/solver.hpp"
@@ -28,7 +28,7 @@ int main(int argc, char * argv[])
   const auto config_path = cli.get<std::string>(0);
 
   tools::Exiter exiter;
-  io::CBoard cboard(config_path);
+  io::RosCBoard cboard(config_path);
   io::Camera camera(config_path);
   auto_aim::YOLO detector(config_path, false);
   auto_aim::Solver solver(config_path);
@@ -51,7 +51,8 @@ int main(int argc, char * argv[])
       auto armors = detector.detect(img);
       auto targets = tracker.track(armors, timestamp);
       const auto gimbal_pos = tools::eulers(solver.R_gimbal2world(), 2, 1, 0);
-      auto command = aimer.aim(targets, timestamp, cboard.bullet_speed, true);
+      auto command =
+        aimer.aim(targets, timestamp, cboard.bullet_speed, solver.R_gimbal2world(), true);
       command.shoot = shooter.shoot(command, aimer, targets, gimbal_pos);
       cboard.send(command);
     } catch (const std::exception & e) {

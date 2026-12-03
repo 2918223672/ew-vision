@@ -225,7 +225,7 @@ int main(int argc, char * argv[])
       const Eigen::Vector3d gimbal_pos{
         current_gimbal.at("yaw").get<double>(), current_gimbal.at("pitch").get<double>(), 0.0};
       auto command = aimer->aim(
-        targets, aim_timestamp, frame.bullet_speed, false);
+        targets, aim_timestamp, frame.bullet_speed, solver.R_gimbal2world(), false);
       command_yaw_step = std::abs(tools::limit_rad(previous_command.yaw - command.yaw));
       gimbal_yaw_error = std::abs(tools::limit_rad(gimbal_pos[0] - previous_command.yaw));
       gimbal_pitch_error = std::abs(tools::limit_rad(gimbal_pos[1] - previous_command.pitch));

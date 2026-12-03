@@ -5,8 +5,9 @@ import serial
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
-from sensor_msgs.msg import Imu
-from std_msgs.msg import Float32MultiArray
+from sensor_msgs.msg import Imu, JointState
+from std_msgs.msg import Float32MultiArray, UInt8
+from auto_aim_interfaces.msg import Target
 from .wire import Parser, VelocityGate, command
 
 
@@ -15,27 +16,67 @@ class Bridge(Node):
         super().__init__('sentry_cboard_bridge')
         defaults = {'device': '/dev/rm_nav', 'cmd_vel_topic': '/cmd_vel',
                     'cmd_timeout_ms': 100, 'max_linear': 2.5, 'max_angular': 3.0,
-                    'imu_frame': 'cboard_imu'}
+                    'vision_timeout_ms': 100, 'imu_frame': 'cboard_imu'}
         for key, value in defaults.items():
             self.declare_parameter(key, value)
         p = lambda key: self.get_parameter(key).value
         self.device = p('device')
         self.imu_frame = p('imu_frame')
         self.gate = VelocityGate(p('cmd_timeout_ms') / 1000.0, p('max_linear'), p('max_angular'))
+        self.vision_timeout = p('vision_timeout_ms') / 1000.0
+        if self.vision_timeout <= 0:
+            raise ValueError('vision_timeout_ms must be positive')
+        self.gimbal = (0.0, 0.0)
+        self.shoot = False
+        self.tracking = False
+        self.gimbal_at = self.shoot_at = self.tracking_at = None
         self.port = None
         self.retry_at = 0.0
         self.start = time.monotonic()
         self.parser = Parser()
         self.create_subscription(Twist, p('cmd_vel_topic'), self.on_velocity, 1)
+        self.create_subscription(JointState, 'cmd_gimbal_joint', self.on_gimbal, 10)
+        self.create_subscription(UInt8, 'cmd_shoot', self.on_shoot, 10)
+        self.create_subscription(Target, 'tracker/target', self.on_target, 10)
         self.motion_pub = self.create_publisher(Twist, 'serial/robot_motion', 10)
         # Raw board IMU only: mounting TF must be supplied by robot configuration.
-        self.imu_pub = self.create_publisher(Imu, 'serial/cboard_imu', 10)
+        self.imu_pub = self.create_publisher(Imu, 'serial/imu', 10)
         self.link_pub = self.create_publisher(Float32MultiArray, 'serial/link_snapshot', 10)
         self.create_timer(0.01, self.tick)
 
     def on_velocity(self, msg):
         if not self.gate.update((msg.linear.x, msg.linear.y, msg.angular.z), time.monotonic()):
             self.get_logger().error('Non-finite cmd_vel rejected; velocity cleared')
+
+    def on_gimbal(self, msg):
+        try:
+            pitch = msg.position[msg.name.index('gimbal_pitch_joint')]
+            yaw = msg.position[msg.name.index('gimbal_yaw_joint')]
+        except (ValueError, IndexError):
+            return
+        if not math.isfinite(pitch) or not math.isfinite(yaw):
+            self.gimbal = (0.0, 0.0)
+            self.gimbal_at = None
+            return
+        self.gimbal = (pitch, yaw)
+        self.gimbal_at = time.monotonic()
+
+    def on_shoot(self, msg):
+        self.shoot = msg.data == 1
+        self.shoot_at = time.monotonic()
+
+    def on_target(self, msg):
+        self.tracking = bool(msg.tracking)
+        self.tracking_at = time.monotonic()
+
+    def vision_command(self, now):
+        gimbal_fresh = self.gimbal_at is not None and now - self.gimbal_at < self.vision_timeout
+        tracking_fresh = self.tracking_at is not None and now - self.tracking_at < self.vision_timeout
+        shoot_fresh = self.shoot_at is not None and now - self.shoot_at < self.vision_timeout
+        tracking = gimbal_fresh and tracking_fresh and self.tracking
+        pitch, yaw = self.gimbal if tracking else (0.0, 0.0)
+        shoot = tracking and shoot_fresh and self.shoot
+        return pitch, yaw, shoot, tracking
 
     def disconnect(self):
         if self.port:
@@ -54,13 +95,15 @@ class Bridge(Node):
                 self.port.reset_input_buffer()
                 self.parser = Parser()
                 self.gate.reset()  # Require a new cmd_vel after reconnect.
-                self.get_logger().info(f'Connected {self.device}; USB navigation only')
+                self.get_logger().info(f'Connected {self.device}; USB navigation and auto-aim')
             except (serial.SerialException, OSError) as exc:
                 self.get_logger().warning(f'USB not ready: {exc}')
                 self.disconnect()
                 return
         try:
-            frame = command(int((now - self.start) * 1000), *self.gate.get(now))
+            pitch, yaw, shoot, tracking = self.vision_command(now)
+            frame = command(int((now - self.start) * 1000), *self.gate.get(now),
+                            pitch, yaw, shoot, tracking)
             if self.port.write(frame) != len(frame):
                 raise serial.SerialException('short USB write')
             for kind, tick, payload in self.parser.feed(self.port.read(min(self.port.in_waiting, 4096))):

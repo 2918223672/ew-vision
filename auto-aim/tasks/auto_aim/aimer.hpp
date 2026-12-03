@@ -38,7 +38,7 @@ public:
   explicit Aimer(const std::string & config_path);
   io::Command aim(
     std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
-    bool to_now = true);
+    const Eigen::Matrix3d & R_gimbal2world, bool to_now = true);
 
 private:
   double yaw_offset_;
@@ -50,6 +50,7 @@ private:
   double low_speed_delay_time_;
   double decision_speed_;
   double drag_k_ = 0.0;
+  Eigen::Vector3d t_muzzle2gimbal_{Eigen::Vector3d::Zero()};
   bool spin_center_aim_ = false;
   bool spin_use_both_heights_ = false;
   bool observed_translation_ = false;

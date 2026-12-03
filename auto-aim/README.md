@@ -2,28 +2,47 @@
 
 Ubuntu 接力验证已完成真实姿态接收、海康采集与模型运行，结果和下一步见 [UBUNTU_STEP1_RESULTS.md](UBUNTU_STEP1_RESULTS.md)。本机优先使用完整 `/opt/MVS/lib/64` 海康 SDK，其他安装位置可设置 CMake 参数 `HIKROBOT_SDK_LIB_DIR`。
 
-新电控框架位于相邻的 `../ele-con/`，学习与迁移见 [USART 重写指南](../ele-con/VISION_PROTOCOL.md)。对应视觉配置为 `configs/sentry_step1.yaml`，使用 SeaSky 帧、921600 波特率，默认关闭自动开火。下面的旧 USART 协议说明对应 `standard3.yaml` 和旧电控工程。
+自瞄运行程序 `standard` 现通过 ROS2 话题接入 C 板原生 USB，不直接打开串口。C 板 USB 由 `navigation/ros2/sentry_cboard_bridge` 独占；配置 `configs/sentry_step1.yaml` 保持 `auto_fire: false`。下面的 USART 协议段是旧诊断工具的兼容说明，不是实车运行路径。
 
-基于 [同济 SuperPower 开源工程](https://github.com/TongjiSuperPower/sp_vision_25) 整理，面向本队 3V3 / 1V1 使用需求：保留装甲板识别、目标跟踪、弹道预测、射击判断、单海康 USB 相机和 C 板 USART 通信。
+基于 [同济 SuperPower 开源工程](https://github.com/TongjiSuperPower/sp_vision_25) 整理，面向本队 3V3 / 1V1 使用需求：保留装甲板识别、目标跟踪、弹道预测、射击判断、单海康 USB 相机和 C 板 USB 通信。
 
-原作者许可证保留在仓库根目录的 `../LICENSE`。本次整理沿用当前工作目录中的参数和 USART 帧格式，没有用原 ZIP 覆盖你的修改。
+原作者许可证保留在仓库根目录的 `../LICENSE`。本次整理沿用当前工作目录中的参数，没有用原 ZIP 覆盖你的修改。
 
 ## 编译与运行
 
-依赖：C++17、CMake、OpenCV、Eigen3、fmt、spdlog、yaml-cpp、nlohmann-json、OpenVINO Runtime、libusb，以及 `io/hikrobot/` 内的海康 SDK。
+依赖：C++17、CMake、ROS2 Humble、`auto_aim_interfaces`、OpenCV、Eigen3、fmt、spdlog、yaml-cpp、nlohmann-json、OpenVINO Runtime、libusb，以及 `io/hikrobot/` 内的海康 SDK。
 
 ```bash
-cmake -S . -B build_clean -DBUILD_DEBUG_TOOLS=ON
-cmake --build build_clean -j2
-./build_clean/standard configs/standard3.yaml
+source /opt/ros/humble/setup.bash
+source /home/ew/ros_ws/install/setup.bash
+cmake -S . -B build_ros2 -DBUILD_ROS2_AUTO_AIM=ON -DBUILD_DEBUG_TOOLS=ON
+cmake --build build_ros2 --target standard -j2
 ```
 
-以上命令在 `auto-aim/` 目录运行，模型和配置中的相对路径以该目录为基准。只编译实车主程序可以使用 `-DBUILD_DEBUG_TOOLS=OFF`。OpenVINO 通过 CMake 自动查找；找不到时传入 `-DOpenVINO_DIR=/实际安装目录/runtime/cmake`。
+以上命令在 `auto-aim/` 目录运行，模型和配置中的相对路径以该目录为基准。桥接包需先构建并安装到 `navigation/install`。只编译实车主程序可以使用 `-DBUILD_DEBUG_TOOLS=OFF`。OpenVINO 通过 CMake 自动查找；找不到时传入 `-DOpenVINO_DIR=/实际安装目录/runtime/cmake`。
+
+在一个终端启动唯一 USB 桥接：
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/ew/ros_ws/install/setup.bash
+source ../navigation/install/setup.bash
+ros2 run sentry_cboard_bridge bridge --ros-args -p device:=/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_305F35873034-if00
+```
+
+在另一个终端启动自瞄：
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/ew/ros_ws/install/setup.bash
+cd /home/ew/Desktop/ew-vision/ew-vision/auto-aim
+./build_ros2/standard configs/sentry_step1.yaml
+```
 
 ## 学习顺序
 
 1. `src/standard.cpp`：完整自瞄流程，只有一个相机实例，每帧发送一次指令。
-2. `io/command.hpp`、`io/cboard.*`：视觉与 C 板收发的数据。
+2. `io/command.hpp`、`io/ros_cboard.*`、`../navigation/ros2/sentry_cboard_bridge/`：自瞄 ROS2 话题与 C 板 USB 收发。
 3. `tasks/auto_aim/armor.*`、`yolo.*`、`yolos/`：装甲板类型与 YOLO 检测。三种模型都是装甲板模型，保留供比较；默认使用现有的 YOLOv5。
 4. `detector.*`、`classifier.*`：传统灯条检测及数字分类，仍是 YOLO 精修/分类的依赖。
 5. `solver.*`：PnP、相机/云台/世界坐标变换。
@@ -93,7 +112,9 @@ yolo_refinement:
 
 `tests/` 中这些程序是交互式调试工具，不是自动单元测试。`calibration/` 保留内参、手眼标定和采图工具。相机内参、手眼外参、云台轴方向和偏移需要针对自己的机器人核实；本次整理没有重新标定。
 
-## USART 协议
+## 旧 USART 诊断协议
+
+本节说明保留的 `io::CBoard` 和 `cboard_comm_test` 旧诊断路径；当前 `standard` 不引用它，也不会打开 USART。
 
 已对照你提供的电控工程 `Application/ins_task.c` 核对帧格式。数值按当前支持的 x86_64/aarch64 平台的小端编码。旧电控接口问题和修正建议已归档到 [FIRMWARE_INTERFACE.md](../docs/legacy/FIRMWARE_INTERFACE.md)。
 
@@ -118,7 +139,7 @@ yolo_refinement:
 
 接收帧只有姿态，因此弹速来自 YAML 的 `bullet_speed`（m/s），默认 23，必须改成实际测量值。当前帧没有电控模式或敌方颜色，敌方颜色来自 `enemy_color`；主程序持续运行自瞄。`auto_fire` 决定是否发送开火请求，正式开火仍需 C 板配合。
 
-串口配置键为 `serial_port`、`baudrate`、`serial_timeout_ms`、`receive_frame_size`、`max_imu_age_ms`。支持旧配置中的 `can_interface` 作为串口路径，但已经不使用 CAN ID。启动未收到姿态会报超时；运行中姿态断流会在等待超时后停止本帧控制并发送取消指令。超过 `max_imu_age_ms`（默认 100 ms）的旧姿态拒绝使用。四元数模长必须位于 0.8 到 1.2，再做归一化，过滤零值、NaN 和明显损坏的数据。
+`standard` 自瞄程序只使用 ROS2 USB 链路，不再直接打开串口：从 `serial/imu` 取姿态，向 `cmd_gimbal_joint`、`cmd_shoot`、`tracker/target` 发布结果。USB 由 `sentry_cboard_bridge` 独占，它合并导航和自瞄字段后向 C 板发送正式 `0x01` 帧，并接收原有 `0x02` IMU 上行。没有添加测试专用回显帧。串口版 `io::CBoard` 仅供旧协议诊断工具使用，不是 `standard` 的运行后端。
 
 累加校验可过滤部分损坏帧，但没有 CRC、序号或电控时间戳，仍无法检测所有错误或准确还原采样时刻。后续增加这些字段必须同步修改电控固件。发送侧检查完整写入，但写入成功只说明字节已交给系统，不代表电控已经接收或执行。当前电控解析函数未接入云台和射击任务；接入时必须设置启用条件和指令超时保护。
 
@@ -153,4 +174,4 @@ python3 tests/cboard_serial_test.py ./build_clean/cboard_serial_probe
 
 整理前源码与参数备份：`/tmp/sp_vision_before_cleanup_20261010.tar.gz`。移出的文件（含旧运行产物）：`/tmp/sp_vision_removed_20261010/`。这两处位于临时目录，可能被系统清理；Git 中已跟踪内容仍可从历史恢复，用户给出的原 ZIP 保持不变。
 
-导航 USB 与视觉 USART 双链路移植、Windows 裸板验收和小电脑部署见 [navigation/README.md](../navigation/README.md)。
+当前自瞄 USB 接口和真机验收见 [NAV_AUTO_AIM_USB_INTERFACE.md](NAV_AUTO_AIM_USB_INTERFACE.md) 与 [navigation/README.md](../navigation/README.md)。旧 USART 双链路报告仅作为历史记录保留。

@@ -27,11 +27,13 @@ def pack(kind, tick, payload):
     return body + struct.pack('<H', crc16(body))
 
 
-def command(tick, vx, vy, wz):
-    if not all(math.isfinite(v) for v in (vx, vy, wz)):
-        raise ValueError('velocity must be finite')
-    # Remaining fields (chassis/gimbal/shoot/tracking) are zero and ignored by MCU.
-    return pack(1, tick, struct.pack('<3f', vx, vy, wz) + bytes(27))
+def command(tick, vx, vy, wz, pitch=0.0, yaw=0.0, shoot=False, tracking=False):
+    values = (vx, vy, wz, pitch, yaw)
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError('command values must be finite')
+    payload = struct.pack('<9f', vx, vy, wz, 0.0, 0.0, 0.0, 0.0, pitch, yaw)
+    payload += bytes((int(bool(shoot)), 0, int(bool(tracking))))
+    return pack(1, tick, payload)
 
 
 class Parser:

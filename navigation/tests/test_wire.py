@@ -20,8 +20,15 @@ class WireTest(unittest.TestCase):
         self.assertEqual(len(results),2)
         self.assertEqual(len(good),49)
         self.assertEqual(results[0][:2],(1,42))
-        self.assertEqual(struct.unpack('<3f',results[0][2][:12]),(.25,-.5,1))
-        self.assertEqual(results[0][2][12:], bytes(27))
+        self.assertEqual(struct.unpack('<9f',results[0][2][:36]),(.25,-.5,1,0,0,0,0,0,0))
+        self.assertEqual(results[0][2][36:], bytes(3))
+
+    def test_command_merges_navigation_and_auto_aim(self):
+        payload=Parser().feed(command(7, 0, 0, 0, .05, -.06, False, True))[0][2]
+        self.assertEqual(struct.unpack('<7f',payload[:28]),(0,0,0,0,0,0,0))
+        self.assertAlmostEqual(struct.unpack('<f',payload[28:32])[0],.05)
+        self.assertAlmostEqual(struct.unpack('<f',payload[32:36])[0],-.06)
+        self.assertEqual(payload[36:],bytes((0,0,1)))
 
     def test_stale_and_reconnect(self):
         gate=VelocityGate()

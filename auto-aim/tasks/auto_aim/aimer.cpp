@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -23,6 +24,12 @@ Aimer::Aimer(const std::string & config_path)
   low_speed_delay_time_ = yaml["low_speed_delay_time"].as<double>();
   decision_speed_ = yaml["decision_speed"].as<double>();
   if (yaml["drag_k"]) drag_k_ = yaml["drag_k"].as<double>();
+  if (yaml["t_muzzle2gimbal"]) {
+    const auto t_muzzle2gimbal_data = yaml["t_muzzle2gimbal"].as<std::vector<double>>();
+    if (t_muzzle2gimbal_data.size() != 3)
+      throw std::runtime_error("t_muzzle2gimbal must contain exactly 3 values");
+    t_muzzle2gimbal_ = Eigen::Vector3d(t_muzzle2gimbal_data.data());
+  }
   spin_center_aim_ = yaml["spin_center_aim"].as<bool>(false);
   spin_use_both_heights_ = yaml["spin_use_both_heights"].as<bool>(false);
   spin_speed_threshold_ = yaml["spin_speed_threshold"].as<double>(0.0);
@@ -33,13 +40,14 @@ Aimer::Aimer(const std::string & config_path)
 
 io::Command Aimer::aim(
   std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
-  bool to_now)
+  const Eigen::Matrix3d & R_gimbal2world, bool to_now)
 {
   fire_command = {false, false, 0, 0};
   debug_prediction = {};
   if (targets.empty()) {
     return {false, false, 0, 0};
   }
+  const Eigen::Vector3d muzzle_in_world = R_gimbal2world * t_muzzle2gimbal_;
   auto target = targets.front();
   if (std::hypot(target.ekf_x()[1], target.ekf_x()[3]) > 0.8)
     observed_translation_ = true;
@@ -67,19 +75,24 @@ io::Command Aimer::aim(
   if (spin_center_aim_ && std::abs(target.ekf_x()[7]) >= spin_speed_threshold_) {
     const bool use_both_heights = spin_use_both_heights_;
     const auto initial_state = target.ekf_x();
-    const double initial_yaw = std::atan2(initial_state[2], initial_state[0]);
-    const double initial_x = initial_state[0] - initial_state[8] * std::cos(initial_yaw);
-    const double initial_y = initial_state[2] - initial_state[8] * std::sin(initial_yaw);
+    const double initial_yaw =
+      std::atan2(initial_state[2] - muzzle_in_world.y(), initial_state[0] - muzzle_in_world.x());
+    const double initial_x =
+      initial_state[0] - initial_state[8] * std::cos(initial_yaw) - muzzle_in_world.x();
+    const double initial_y =
+      initial_state[2] - initial_state[8] * std::sin(initial_yaw) - muzzle_in_world.y();
     tools::Trajectory initial_trajectory(
-      bullet_speed, std::hypot(initial_x, initial_y), initial_state[4], drag_k_);
+      bullet_speed, std::hypot(initial_x, initial_y), initial_state[4] - muzzle_in_world.z(), drag_k_);
     if (initial_trajectory.unsolvable) return {false, false, 0, 0};
 
     target.predict(future + std::chrono::microseconds(
                               static_cast<int64_t>(initial_trajectory.fly_time * 1e6)));
     const auto state = target.ekf_x();
-    const double center_yaw = std::atan2(state[2], state[0]);
-    const double front_x = state[0] - state[8] * std::cos(center_yaw);
-    const double front_y = state[2] - state[8] * std::sin(center_yaw);
+    const double center_x = state[0] - muzzle_in_world.x();
+    const double center_y = state[2] - muzzle_in_world.y();
+    const double center_yaw = std::atan2(center_y, center_x);
+    const double front_x = state[0] - state[8] * std::cos(center_yaw) - muzzle_in_world.x();
+    const double front_y = state[2] - state[8] * std::sin(center_yaw) - muzzle_in_world.y();
     const auto armors = target.armor_xyza_list();
     double smallest_angle = 1e10;
     int closest_id = 0;
@@ -95,17 +108,18 @@ io::Command Aimer::aim(
       }
     }
     const double lateral_error =
-      std::abs(closest[0] * std::sin(center_yaw) - closest[1] * std::cos(center_yaw));
+      std::abs((closest[0] - muzzle_in_world.x()) * std::sin(center_yaw) -
+               (closest[1] - muzzle_in_world.y()) * std::cos(center_yaw));
     const double fire_half_width =
       observed_translation_ ? spin_moving_fire_half_width_ : spin_fire_half_width_;
     debug_aim_point = {smallest_angle < 0.5 && lateral_error <= fire_half_width,
                        closest, closest_id};
     tools::Trajectory trajectory(
-      bullet_speed, std::hypot(front_x, front_y), closest[2], drag_k_);
+      bullet_speed, std::hypot(front_x, front_y), closest[2] - muzzle_in_world.z(), drag_k_);
     if (trajectory.unsolvable) return {false, false, 0, 0};
-    const double center_distance_sq = state[0] * state[0] + state[2] * state[2];
+    const double center_distance_sq = center_x * center_x + center_y * center_y;
     const double yaw_rate = center_distance_sq > 1e-6 ?
-      (state[0] * state[3] - state[2] * state[1]) / center_distance_sq : 0.0;
+      (center_x * state[3] - center_y * state[1]) / center_distance_sq : 0.0;
     fire_command = {
       true, false, center_yaw + yaw_offset_, -(trajectory.pitch + pitch_offset_), yaw_rate};
     return fire_command;
@@ -114,7 +128,7 @@ io::Command Aimer::aim(
   auto aim_point0 = choose_aim_point(target);
   debug_aim_point = aim_point0;
 
-  Eigen::Vector3d xyz0 = aim_point0.xyza.head(3);
+  Eigen::Vector3d xyz0 = aim_point0.xyza.head(3) - muzzle_in_world;
   auto d0 = std::sqrt(xyz0[0] * xyz0[0] + xyz0[1] * xyz0[1]);
   tools::Trajectory trajectory0(bullet_speed, d0, xyz0[2], drag_k_);
   if (trajectory0.unsolvable) {
@@ -141,7 +155,7 @@ io::Command Aimer::aim(
     debug_aim_point = aim_point;
 
     // 计算新弹道
-    Eigen::Vector3d xyz = aim_point.xyza.head(3);
+    Eigen::Vector3d xyz = aim_point.xyza.head(3) - muzzle_in_world;
     double d = std::sqrt(xyz.x() * xyz.x() + xyz.y() * xyz.y());
     current_traj = tools::Trajectory(bullet_speed, d, xyz.z(), drag_k_);
 
@@ -165,7 +179,7 @@ io::Command Aimer::aim(
   }
 
   // 计算最终角度
-  Eigen::Vector3d final_xyz = debug_aim_point.xyza.head(3);
+  Eigen::Vector3d final_xyz = debug_aim_point.xyza.head(3) - muzzle_in_world;
   double yaw = std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset_;
   double pitch = -(current_traj.pitch + pitch_offset_);  //世界坐标系下pitch向上为负
   const auto velocity = impact_target.armor_velocity(debug_aim_point.armor_id);

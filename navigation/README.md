@@ -1,4 +1,23 @@
-# 导航 USB + 视觉 USART 双链路验收
+# C 板导航与自瞄通信
+
+## 当前 USB 方案
+
+当前运行路径是单条 C 板原生 USB CDC：`cmd_vel` 和自瞄 ROS2 话题由 `sentry_cboard_bridge` 合并为正式 `0x01` 命令帧；电控按原协议发送 `0x02` IMU 到 `serial/imu`。不增加命令回显帧或测试专用 ID。自瞄 `standard` 只构建 ROS2/USB 版本，不直接打开 USART。
+
+本机真机验收已使用全零速度、零角度、不跟踪、不射击指令，验证正式 `0x01` 下行写入和连续 `0x02` IMU 上行。复测命令：
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/ew/ros_ws/install/setup.bash
+source navigation/install/setup.bash
+python3 navigation/tests/ros_bridge_board_check.py \
+  --usb /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_305F35873034-if00 \
+  --send-test
+```
+
+下方内容是此前 USB 导航 + USART 视觉方案的历史验收和实现细节；当前不要启动 CH340 视觉串口或旧 `standard` 二进制。
+
+## 历史双链路材料（不用于当前运行）
 
 Windows 按步骤操作请先看 [WINDOWS_DUAL_LINK_TEST.md](WINDOWS_DUAL_LINK_TEST.md)。
 Windows 调试器观察真实视觉与导航时，按 [真实数据双机验证说明](WINDOWS_REAL_DATA_TEST.md) 操作；单台双系统不能同时运行 Ubuntu 程序和 Windows 调试器。

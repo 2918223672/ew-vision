@@ -88,6 +88,7 @@ spin_use_both_heights: true
 spin_speed_threshold: 2.0
 spin_fire_half_width: 0.075
 spin_moving_fire_half_width: 0.10
+t_muzzle2gimbal: [0.20783, 0.0, 0.1096]
 
 first_tolerance: 2
 second_tolerance: 1.2
