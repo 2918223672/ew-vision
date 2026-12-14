@@ -10,7 +10,9 @@ import threading
 import time
 
 
-def run_case(probe, frame_size, seasky=False):
+def run_case(probe, frame_size=19, protocol="legacy19"):
+    seasky = protocol == "seasky_v1"
+    master_machine = protocol == "master_machine_v1"
     master, slave = pty.openpty()
     process = None
     thread = None
@@ -19,7 +21,7 @@ def run_case(probe, frame_size, seasky=False):
             config.write(
                 f"serial_port: {os.ttyname(slave)}\n"
                 f"receive_frame_size: {frame_size}\n"
-                f"serial_protocol: {'seasky_v1' if seasky else 'legacy19'}\n"
+                f"serial_protocol: {protocol}\n"
                 "baudrate: 115200\nserial_timeout_ms: 300\n"
                 "max_imu_age_ms: 100\n"
             )
@@ -28,6 +30,9 @@ def run_case(probe, frame_size, seasky=False):
                 [probe, config.name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT
             )
             def make_frame(values):
+                if master_machine:
+                    return master_frame(2, struct.pack("<6f", values[0], values[1], values[2],
+                                                       0, 0, values[3]))
                 data = b"\x55\xaa" + struct.pack("<4f", *values)
                 if seasky:
                     return sea_frame(2, 0, struct.pack("<4f", *values))
@@ -59,7 +64,8 @@ def run_case(probe, frame_size, seasky=False):
             thread.start()
             packet = b""
             deadline = time.monotonic() + 2
-            while len(packet) < (18 if seasky else 16) and time.monotonic() < deadline:
+            expected_size = 49 if master_machine else (18 if seasky else 16)
+            while len(packet) < expected_size and time.monotonic() < deadline:
                 if select.select([master], [], [], 0.1)[0]:
                     packet += os.read(master, 1024)
             output = process.communicate(timeout=4)[0].decode()
@@ -68,11 +74,21 @@ def run_case(probe, frame_size, seasky=False):
             expected += bytes([sum(expected[2:]) & 255])
             if seasky:
                 expected = sea_frame(1, 1, struct.pack("<2f", 0.25, -0.5))
-            assert packet == expected, (packet, expected)
+            if master_machine:
+                assert len(packet) == 49, packet
+                assert packet[:3] == b"\x5a\x2b\x01", packet
+                assert packet[3] == master_crc8(packet[:3]), packet
+                assert struct.unpack("<f", packet[36:40])[0] == -0.5, packet
+                assert struct.unpack("<f", packet[40:44])[0] == 0.25, packet
+                assert packet[44:47] == b"\x00\x00\x01", packet
+                assert struct.unpack("<H", packet[-2:])[0] == master_crc16(packet[:-2]), packet
+            else:
+                assert packet == expected, (packet, expected)
             assert process.returncode == 0, output
             for marker in ["IMU_OK", "STALE_OK", "TIMEOUT_OK"]:
                 assert marker in output, output
-            print(f"PASS: {'SeaSky' if seasky else str(frame_size) + '-byte'} RX, fragments/bursts/noise, TX checksum, stale/timeout")
+            name = "MasterMachine" if master_machine else ("SeaSky" if seasky else str(frame_size) + "-byte")
+            print(f"PASS: {name} RX, fragments/bursts/noise, TX checksum, stale/timeout")
     finally:
         if thread is not None:
             thread.join()
@@ -99,8 +115,34 @@ def sea_frame(command, flags, payload):
     return data + struct.pack("<H", c)
 
 
+def master_crc8(data):
+    c = 0xff
+    for byte in data:
+        c ^= byte
+        for _ in range(8):
+            c = (c >> 1) ^ (0x8c if c & 1 else 0)
+    return c
+
+
+def master_crc16(data):
+    c = 0xffff
+    for byte in data:
+        c ^= byte
+        for _ in range(8):
+            c = (c >> 1) ^ (0x8408 if c & 1 else 0)
+    return c
+
+
+def master_frame(command, payload, tick=1234):
+    head = bytes((0x5a, len(payload) + 4, command))
+    body = head + bytes((master_crc8(head),)) + struct.pack("<I", tick) + payload
+    return body + struct.pack("<H", master_crc16(body))
+
+
 if __name__ == "__main__":
     for size in [18, 19]:
         run_case(sys.argv[1] if len(sys.argv) > 1 else "./build_clean/cboard_serial_probe", size)
 
-    run_case(sys.argv[1] if len(sys.argv) > 1 else "./build_clean/cboard_serial_probe", 19, True)
+    probe = sys.argv[1] if len(sys.argv) > 1 else "./build_clean/cboard_serial_probe"
+    run_case(probe, protocol="seasky_v1")
+    run_case(probe, protocol="master_machine_v1")

@@ -61,6 +61,14 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
 
 std::string Tracker::state() const { return state_; }
 
+void Tracker::reset()
+{
+  state_ = "lost";
+  detect_count_ = 0;
+  temp_lost_count_ = 0;
+  invalid_coast_count_ = 0;
+}
+
 std::list<Target> Tracker::track(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool use_enemy_color)
 {
@@ -144,8 +152,12 @@ void Tracker::state_machine(bool found)
   else if (state_ == "tracking") {
     if (found) return;
 
-    temp_lost_count_ = 1;
-    state_ = "temp_lost";
+    if (max_temp_lost_count_ <= 0) {
+      reset();
+    } else {
+      temp_lost_count_ = 1;
+      state_ = "temp_lost";
+    }
   }
 
   else if (state_ == "temp_lost") {

@@ -44,6 +44,7 @@ private:
   std::chrono::milliseconds timeout_{1000};
   std::chrono::milliseconds max_imu_age_{100};
   bool seasky_ = false;
+  bool master_machine_ = false;
   size_t receive_frame_size_ = 19;
 
   void receive_loop();

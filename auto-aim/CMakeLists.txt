@@ -40,12 +40,13 @@ if(BUILD_ROS2_AUTO_AIM)
   ament_target_dependencies(io_ros rclcpp sensor_msgs example_interfaces auto_aim_interfaces)
 
   add_executable(standard src/standard.cpp)
-  target_link_libraries(standard auto_aim tools io_ros)
-  ament_target_dependencies(standard rclcpp sensor_msgs example_interfaces auto_aim_interfaces)
+  target_link_libraries(standard auto_aim tools io)
 endif()
 
-add_executable(cboard_comm_test src/cboard_comm_test.cpp)
-target_link_libraries(cboard_comm_test io tools)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cboard_comm_test.cpp")
+  add_executable(cboard_comm_test src/cboard_comm_test.cpp)
+  target_link_libraries(cboard_comm_test io tools)
+endif()
 
 add_executable(auto_aim_sim src/auto_aim_sim.cpp)
 target_link_libraries(auto_aim_sim auto_aim tools sim_io)

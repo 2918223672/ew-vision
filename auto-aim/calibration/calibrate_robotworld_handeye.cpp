@@ -34,8 +34,13 @@ Eigen::Quaterniond read_q(const std::string & q_path)
 {
   std::ifstream q_file(q_path);
   double w, x, y, z;
-  q_file >> w >> x >> y >> z;
-  return {w, x, y, z};
+  if (!(q_file >> w >> x >> y >> z))
+    throw std::runtime_error("Missing or invalid IMU quaternion: " + q_path);
+  Eigen::Quaterniond q(w, x, y, z);
+  const auto norm = q.norm();
+  if (!q.coeffs().allFinite() || norm < 0.8 || norm > 1.2)
+    throw std::runtime_error("Invalid IMU quaternion norm: " + q_path);
+  return q.normalized();
 }
 
 void load(
@@ -63,8 +68,8 @@ void load(
     auto img_path = fmt::format("{}/{}.jpg", input_folder, i);
     auto q_path = fmt::format("{}/{}.txt", input_folder, i);
     auto img = cv::imread(img_path);
-    Eigen::Quaterniond q = read_q(q_path);
     if (img.empty()) break;
+    Eigen::Quaterniond q = read_q(q_path);
 
     // 计算云台的欧拉角
     Eigen::Matrix3d R_imubody2imuabs = q.toRotationMatrix();
@@ -99,8 +104,12 @@ void load(
     cv::eigen2cv(R_world2gimbal, R_world2gimbal_cv);
     cv::Mat rvec, tvec;
     auto centers_3d_ = centers_3d(pattern_size, center_distance_mm);
-    cv::solvePnP(
+    const bool pnp_ok = cv::solvePnP(
       centers_3d_, centers_2d, camera_matrix, distort_coeffs, rvec, tvec, false, cv::SOLVEPNP_IPPE);
+    if (!pnp_ok) {
+      fmt::print("[failure] solvePnP {}\n", img_path);
+      continue;
+    }
 
     // 记录所需的数据
     R_world2gimbal_list.emplace_back(R_world2gimbal_cv);
@@ -163,6 +172,8 @@ int main(int argc, char * argv[])
   load(
     input_folder, config_path, R_gimbal2imubody_data, R_world2gimbal_list, t_world2gimbal_list,
     rvecs, tvecs);
+  if (rvecs.size() < 3)
+    throw std::runtime_error("Robot-world hand-eye calibration needs at least 3 valid pairs");
 
   // 手眼标定
   cv::Mat R_gimbal2camera, t_gimbal2camera;

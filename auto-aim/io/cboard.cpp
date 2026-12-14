@@ -13,6 +13,29 @@
 
 namespace io
 {
+namespace
+{
+uint8_t master_crc8(const uint8_t * data, size_t size)
+{
+  uint8_t crc = 0xff;
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0x8c : 0);
+  }
+  return crc;
+}
+
+uint16_t master_crc16(const uint8_t * data, size_t size)
+{
+  uint16_t crc = 0xffff;
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
+  }
+  return crc;
+}
+}  // namespace
+
 CBoard::CBoard(const std::string & config_path)
 {
   const auto yaml = tools::load(config_path);
@@ -28,10 +51,12 @@ CBoard::CBoard(const std::string & config_path)
   if (max_imu_age_.count() <= 0) throw std::runtime_error("max_imu_age_ms must be positive");
   const auto protocol = yaml["serial_protocol"].as<std::string>("legacy19");
   seasky_ = protocol == "seasky_v1";
-  if (!seasky_ && protocol != "legacy19")
-    throw std::runtime_error("serial_protocol must be legacy19 or seasky_v1");
+  master_machine_ = protocol == "master_machine_v1";
+  if (!seasky_ && !master_machine_ && protocol != "legacy19")
+    throw std::runtime_error(
+      "serial_protocol must be legacy19, seasky_v1 or master_machine_v1");
   receive_frame_size_ = seasky_ ? 19 : yaml["receive_frame_size"].as<size_t>(19);
-  if (receive_frame_size_ != 18 && receive_frame_size_ != 19)
+  if (!master_machine_ && receive_frame_size_ != 18 && receive_frame_size_ != 19)
     throw std::runtime_error("receive_frame_size must be 18 or 19 for legacy protocol");
 
   serial_ = std::make_unique<serial::Serial>(
@@ -47,9 +72,11 @@ CBoard::CBoard(const std::string & config_path)
     lock.unlock();
     running_ = false;
     if (receive_thread_.joinable()) receive_thread_.join();
-    throw std::runtime_error("CBoard IMU startup timeout: check USART wiring and frame format");
+    throw std::runtime_error("CBoard IMU startup timeout: check device and frame format");
   }
-  tools::logger()->info("[CBoard] USART ready on {}, bullet speed {} m/s", port, bullet_speed);
+  tools::logger()->info(
+    "[CBoard] {} IMU ready on {}, bullet speed {} m/s",
+    master_machine_ ? "MasterMachine USB" : "USART", port, bullet_speed);
 }
 
 CBoard::~CBoard()
@@ -74,7 +101,9 @@ void CBoard::receive_loop()
         continue;
       }
       const auto n = serial_->read(incoming.data(), count);
-      if (seasky_) {
+      if (master_machine_) {
+        buffer.insert(buffer.end(), incoming.begin(), incoming.begin() + n);
+      } else if (seasky_) {
         std::array<uint8_t, VISION_ATTITUDE_SIZE> frame{};
         for (size_t j = 0; j < n; ++j) {
           if (!VisionFeed(&parser, incoming[j], 2, frame.size(), frame.data())) continue;
@@ -90,6 +119,58 @@ void CBoard::receive_loop()
         buffer.insert(buffer.end(), incoming.begin(), incoming.begin() + n);
       }
       const auto timestamp = std::chrono::steady_clock::now();
+
+      if (master_machine_) {
+        size_t i = 0;
+        while (i + 4 <= buffer.size()) {
+          if (buffer[i] != 0x5a) {
+            ++i;
+            continue;
+          }
+          if (master_crc8(buffer.data() + i, 3) != buffer[i + 3]) {
+            ++i;
+            continue;
+          }
+          const size_t frame_size = static_cast<size_t>(buffer[i + 1]) + 6;
+          if (frame_size < 10 || frame_size > 64) {
+            ++i;
+            continue;
+          }
+          if (i + frame_size > buffer.size()) break;
+          const uint16_t expected_crc = static_cast<uint16_t>(buffer[i + frame_size - 2]) |
+                                        (static_cast<uint16_t>(buffer[i + frame_size - 1]) << 8);
+          if (master_crc16(buffer.data() + i, frame_size - 2) != expected_crc) {
+            ++i;
+            continue;
+          }
+
+          // ID 0x02: yaw, pitch, roll, wyaw, wpitch, wroll; all are little-endian rad/rad/s.
+          if (buffer[i + 2] == 0x02 && frame_size == 34) {
+            std::array<float, 6> ypr_w{};
+            std::memcpy(ypr_w.data(), buffer.data() + i + 8, sizeof(ypr_w));
+            if (std::all_of(ypr_w.begin(), ypr_w.end(), [](float value) {
+                  return std::isfinite(value);
+                })) {
+              const Eigen::Quaterniond q =
+                Eigen::AngleAxisd(ypr_w[0], Eigen::Vector3d::UnitZ()) *
+                Eigen::AngleAxisd(ypr_w[1], Eigen::Vector3d::UnitY()) *
+                Eigen::AngleAxisd(ypr_w[2], Eigen::Vector3d::UnitX());
+              {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!samples_.empty() && samples_.back().timestamp == timestamp)
+                  samples_.back().q = q;
+                else
+                  samples_.push_back({q, timestamp});
+                while (samples_.size() > 5000) samples_.pop_front();
+              }
+              received_.notify_all();
+            }
+          }
+          i += frame_size;
+        }
+        buffer.erase(buffer.begin(), buffer.begin() + i);
+        continue;
+      }
 
       size_t i = 0;
       while (i + receive_frame_size_ <= buffer.size()) {
@@ -129,7 +210,7 @@ void CBoard::receive_loop()
       buffer.erase(buffer.begin(), buffer.begin() + i);
     }
   } catch (const std::exception & e) {
-    tools::logger()->error("[CBoard] USART receive failed: {}", e.what());
+    tools::logger()->error("[CBoard] IMU receive failed: {}", e.what());
   }
   running_ = false;
   received_.notify_all();
@@ -169,6 +250,36 @@ void CBoard::send(Command command) const
   const float pitch = static_cast<float>(command.pitch);
   if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
     send({false, false, 0, 0});
+    return;
+  }
+  if (master_machine_) {
+    std::array<uint8_t, 49> packet{};
+    packet[0] = 0x5a;
+    packet[1] = 43;
+    packet[2] = 0x01;
+    packet[3] = master_crc8(packet.data(), 3);
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+    const uint32_t tick = static_cast<uint32_t>(now_ms);
+    std::memcpy(packet.data() + 4, &tick, sizeof(tick));
+    std::memcpy(packet.data() + 36, &pitch, sizeof(pitch));
+    std::memcpy(packet.data() + 40, &yaw, sizeof(yaw));
+    packet[44] = command.control && command.shoot ? 1 : 0;
+    packet[46] = command.control ? 1 : 0;
+    const uint16_t crc = master_crc16(packet.data(), packet.size() - 2);
+    packet[47] = static_cast<uint8_t>(crc);
+    packet[48] = static_cast<uint8_t>(crc >> 8);
+    try {
+      size_t sent = 0;
+      while (sent < packet.size()) {
+        const auto n = serial_->write(packet.data() + sent, packet.size() - sent);
+        if (!n) throw std::runtime_error("MasterMachine USB write timeout");
+        sent += n;
+      }
+    } catch (const std::exception & e) {
+      tools::logger()->warn("[CBoard] MasterMachine USB send failed: {}", e.what());
+    }
     return;
   }
   if (seasky_) {

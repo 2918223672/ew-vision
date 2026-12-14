@@ -5,12 +5,20 @@ center_distance_mm: 40
 R_gimbal2imubody: [1, 0, 0, 0, 1, 0,  0, 0, 1]
 
 camera_name: "hikrobot"
-exposure_ms: 3
+exposure_ms: 30.0
 gain: 10.0
 vid_pid: "2bdf:0001"
 
+camera_matrix: [2403.8821127103565, 0, 677.98882586380546, 0, 2417.082526590144, 598.35493231655494, 0, 0, 1]
+distort_coeffs: [-0.069575128976527123, 0.3117403002134429, 0.0047917176039879291, 0.0012691109002076659, 0]
+
+# 相机同理想情况的偏角: yaw0.73 pitch-1.57 roll4.76 degree
+R_camera2gimbal: [-0.015034467004376939, -0.026245921190759209, 0.99954245353698856, -0.99644390403705529, 0.083280720676185416, -0.012801080854648626, -0.082906639717735181, -0.99618044208090328, -0.027404669423475525]
+t_camera2gimbal: [0.27258210230270075, -0.019069259281636403, 0.026863932153486623]
+
 #####-----cboard参数-----#####
-serial_port: "/dev/rm_serial"
+serial_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_305F35873034-if00"
+serial_protocol: "master_machine_v1"
 baudrate: 115200
 serial_timeout_ms: 1000
 max_imu_age_ms: 100
