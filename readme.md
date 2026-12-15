@@ -1,113 +1,88 @@
-# RoboMaster 单相机装甲板自瞄
+# ew-vision
 
-Ubuntu 接力验证已完成真实姿态接收、海康采集与模型运行，结果和下一步见 [UBUNTU_STEP1_RESULTS.md](UBUNTU_STEP1_RESULTS.md)。本机优先使用完整 `/opt/MVS/lib/64` 海康 SDK，其他安装位置可设置 CMake 参数 `HIKROBOT_SDK_LIB_DIR`。
+**ew-vision 是 RoboMaster 哨兵机器人在 Linux 小电脑上运行的单相机视觉工程。** 代码使用 C++17，仓库里有主程序和仿真程序的源码、相机接口、通用工具和配置样例。C 板固件由独立的 `ew-control` 工程维护。
 
-新电控框架的步骤 1 工作副本位于 `new_framework/`，学习与迁移见 [USART 重写指南](new_framework/VISION_PROTOCOL.md)。对应视觉配置为 `configs/sentry_step1.yaml`，使用 SeaSky 帧、921600 波特率，默认关闭自动开火。下面的旧 USART 协议说明对应 `standard3.yaml` 和旧电控工程。
+想从一个小例子读起，可以先打开 [camera_test.cpp](auto-aim/tests/camera_test.cpp)。这个例子的取图循环展示了工程里几种常见的写法：从配置创建对象、通过统一接口读数据、用时间戳计算指标，以及在退出时释放资源。
 
-基于 [同济 SuperPower 开源工程](https://github.com/TongjiSuperPower/sp_vision_25) 整理，面向本队 3V3 / 1V1 使用需求：保留装甲板识别、目标跟踪、弹道预测、射击判断、单海康 USB 相机和 C 板 USART 通信。
+## 代码是怎么组织的
 
-原作者许可证保留在 `LICENSE`。本次整理沿用当前工作目录中的参数和 USART 帧格式，没有用原 ZIP 覆盖你的修改。
+[根目录的 CMakeLists.txt](CMakeLists.txt) 把 [auto-aim/](auto-aim/) 加入工程。具体哪些文件组成库、哪些文件有独立的 `main()`，写在[模块构建文件](auto-aim/CMakeLists.txt)里。
 
-## 编译与运行
+| 想了解的问题 | 从哪里读 | 重点看什么 |
+| --- | --- | --- |
+| 程序从哪里开始？ | [src/](auto-aim/src/) | 主程序和仿真程序有各自的入口。先看循环外创建了哪些对象，再看循环内哪些操作会重复执行。 |
+| 数据从哪里来？ | [io/](auto-aim/io/) | 相机和仿真输入分别封装。上层使用图像、时间戳等 C++ 类型，设备相关的代码留在实现里。 |
+| 哪些代码属于项目业务？ | [tasks/](auto-aim/tasks/) | 视觉处理代码按职责拆成多个类，模块对外提供的函数在对应的头文件里。 |
+| 哪些代码可以单独读？ | [tools/](auto-aim/tools/) | 配置读取、日志、线程间队列、图像工具和文件录制。 |
+| 配置和数据放在哪里？ | [configs/](auto-aim/configs/) · [assets/](auto-aim/assets/) | YAML 保存参数，模型文件单独存放。 |
+| 示例程序和辅助工具在哪里？ | [tests/](auto-aim/tests/) · [calibration/](auto-aim/calibration/) | 其中有带独立入口的可执行程序和脚本。部分示例需要人工观察输出，不能把它们都当作自动化单元测试。 |
 
-依赖：C++17、CMake、OpenCV、Eigen3、fmt、spdlog、yaml-cpp、nlohmann-json、OpenVINO Runtime、libusb，以及 `io/hikrobot/` 内的海康 SDK。
+## 主程序和仿真程序共用哪些代码？
 
-```bash
-cmake -S . -B build_clean -DBUILD_DEBUG_TOOLS=ON
-cmake --build build_clean -j2
-./build_clean/standard configs/standard3.yaml
+这两个程序各有一个 `main()`。如果把[模块 CMake 文件](auto-aim/CMakeLists.txt)中两条 `target_link_libraries` 声明并排看，就能看出哪些代码被复用、哪些代码负责不同的输入。
+
+| 入口 | 直接链接的库 | 入口负责什么 |
+| --- | --- | --- |
+| [standard.cpp](auto-aim/src/standard.cpp) | `auto_aim`、`tools`、`io` | 解析命令行、读取配置，创建相机等对象，并在主循环里读取图像。 |
+| [auto_aim_sim.cpp](auto-aim/src/auto_aim_sim.cpp) | `auto_aim`、`tools`、`sim_io` | 通过 `SimClient` 接收仿真数据，使用仿真帧里的图像和时间信息。 |
+
+两个入口都使用[视觉业务库](auto-aim/tasks/auto_aim/CMakeLists.txt)和[公共工具库](auto-aim/tools/CMakeLists.txt)。输入的区别可以在 [io/CMakeLists.txt](auto-aim/io/CMakeLists.txt) 里看到：`io` 包含设备相关实现，`sim_io` 由 `sim_client.cpp` 单独组成。读仿真输入的数据结构时，可以从 [SimFrame](auto-aim/io/sim_client.hpp) 开始。
+
+这两个入口还共用 [tools::Exiter](auto-aim/tools/exiter.cpp)。它在构造时注册 `SIGINT` 处理函数。按下 Ctrl+C 时，处理函数设置退出标记，主循环在检查到标记后结束。这个设计把“收到退出请求”和“在正常流程中释放资源”分开了。
+
+## 跟着一帧图像读代码
+
+### 1. 为什么调用方只写了一行 `read()`？
+
+在相机示例里，调用方准备两个变量，一次调用同时拿到图像和时间戳：
+
+```cpp
+cv::Mat img;
+std::chrono::steady_clock::time_point timestamp;
+camera.read(img, timestamp);
 ```
 
-在工程根目录运行，模型和配置中的相对路径以当前目录为基准。只编译实车主程序可以使用 `-DBUILD_DEBUG_TOOLS=OFF`。OpenVINO 通过 CMake 自动查找；找不到时传入 `-DOpenVINO_DIR=/实际安装目录/runtime/cmake`。
+[相机头文件](auto-aim/io/camera.hpp)把接口和实现分开。这里的两个参数都是引用，所以 `read()` 可以直接写入调用方的变量。沿着这行代码往下读，会遇到三个角色：
 
-## 学习顺序
+- `io::Camera` 是调用方使用的对象。[构造函数](auto-aim/io/camera.cpp)读取 YAML，根据相机名称创建具体实现。
+- `CameraBase` 规定了具体实现要提供的 `read()` 接口。外层的 `Camera::read()` 把调用转交给它所持有的对象。
+- [HikRobot](auto-aim/io/hikrobot/hikrobot.cpp) 是当前的相机实现。采集线程把图像和时间戳放在同一个数据项里，读取线程一次取出这一对数据。
 
-1. `src/standard.cpp`：完整自瞄流程，只有一个相机实例，每帧发送一次指令。
-2. `io/command.hpp`、`io/cboard.*`：视觉与 C 板收发的数据。
-3. `tasks/auto_aim/armor.*`、`yolo.*`、`yolos/`：装甲板类型与 YOLO 检测。三种模型都是装甲板模型，保留供比较；默认使用现有的 YOLOv5。
-4. `detector.*`、`classifier.*`：传统灯条检测及数字分类，仍是 YOLO 精修/分类的依赖。
-5. `solver.*`：PnP、相机/云台/世界坐标变换。
-6. `tracker.*`、`target.*`：目标状态机、EKF 和旋转装甲板预测。
-7. `aimer.*`、`tools/trajectory.*`、`shooter.*`：弹道补偿、提前量和射击条件。
-
-细分目录见 [CODE_STRUCTURE.md](CODE_STRUCTURE.md)。自瞄的装甲板类别和相关目标模型沿用原工程，包括基地/前哨站类别；没有删除模型输出类别，以免破坏类别映射。
-
-## 配置与调试
-
-实车配置为 `configs/standard3.yaml`；`configs/camera.yaml` 只配置海康相机；`configs/calibration.yaml` 用于标定；`configs/demo.yaml` 仅用于随附视频回放，不能当作实车标定结果。
-
-```bash
-# 仅查看相机，不发送云台或开火指令
-./build_clean/camera_test -d
-# 相机 + 装甲板检测，不需要 C 板
-./build_clean/camera_detect_test configs/standard3.yaml
-# 仅查看 C 板姿态，不发送云台或开火指令
-./build_clean/cboard_test configs/standard3.yaml
-# 视频检测
-./build_clean/detector_video_test assets/demo/demo.avi -c=configs/demo.yaml
-# 带四元数记录的离线自瞄回放
-./build_clean/auto_aim_test
-# 没有图形桌面的环境
-./build_clean/auto_aim_test --display=false -e=30
+```mermaid
+flowchart LR
+    A[相机采集线程] -->|图像和时间戳| B[有界队列]
+    B -->|取出一项| C[相机示例主循环]
+    C --> D[统计帧间隔和亮度]
+    C --> E[按需显示画面]
 ```
 
-`tests/` 中这些程序是交互式调试工具，不是自动单元测试。`calibration/` 保留内参、手眼标定和采图工具。相机内参、手眼外参、云台轴方向和偏移需要针对自己的机器人核实；本次整理没有重新标定。
+### 2. 为什么第一帧没有帧率？
 
-## USART 协议
+[相机示例](auto-aim/tests/camera_test.cpp)收到第一张非空图像时，只记下起始时间。第二张到来后，才有两个时间点可以相减。这样，打开相机到拿到第一张图之间的等待时间就不会算进帧间隔。
 
-已对照你提供的电控工程 `Application/ins_task.c` 核对帧格式。数值按当前支持的 x86_64/aarch64 平台的小端编码。电控现存问题和修正建议见 [FIRMWARE_INTERFACE.md](FIRMWARE_INTERFACE.md)。
+例如，相邻两帧间隔 0.04 秒，瞬时帧率就是 `1 / 0.04 = 25 FPS`。平均帧率的分子则是 `frames - 1`：从第一帧到第十帧只有九段间隔。这个区别解释了示例中两种帧率为什么会不同。
 
-接收使用电控发送函数定义的 19 字节格式；末字节是累加校验，没有固定帧尾。`receive_frame_size: 18` 仅用于兼容其他不带校验的旧固件，本队配置保持 19。
+## 后台录制：文件是怎么写出来的
 
-| 偏移 | 内容 |
+[Recorder](auto-aim/tools/recorder.cpp) 是另一个使用队列的例子。它把提交数据和写磁盘分给两个线程。上面的相机示例没有创建 `Recorder`，因此查看画面时不会自动生成录像。
+
+1. **提交数据。** `record()` 跳过空图像，按设定的采样间隔选择数据，把图像、配套数据和时间戳放进一个 [FrameData](auto-aim/tools/recorder.hpp) 对象。
+2. **后台写入。** `save_to_file()` 从队列取出一项，将图像写到 AVI 文件，同时向同名 TXT 文件写一行记录。文件名使用系统日期和时间，记录中的相对时间使用单调时钟计算。
+3. **结束录制。** 析构函数设置停止标志，尝试用一个空帧唤醒可能正在等待的写入线程，再通过 `join()` 等待线程结束，最后关闭文件。
+
+这里有个容易忽略的细节：[ThreadSafeQueue](auto-aim/tools/thread_safe_queue.hpp) 的 `pop()` 在队列为空时会等待，`push()` 在队列已满时的行为则由模板参数决定。录制器使用容量为 1 的默认队列。如果上一项还没取走，新提交的一项会被舍弃。因此，调用 `record()` 的次数不等于最终写入的视频帧数。
+
+## 配置、日志和录像
+
+[相机构造函数](auto-aim/io/camera.cpp)先用 `tools::load()` 将 YAML 文件读成节点，再用 `tools::read<T>()` 读取具体字段。比如，相机名称读作字符串，曝光时间读作浮点数。[yaml.hpp](auto-aim/tools/yaml.hpp) 把文件打不开、语法解析失败、缺少必需字段分别记录到日志。这个封装只负责经过它的调用；代码里也能看到直接调用 `YAML::LoadFile()` 的地方。
+
+| 位置 | 内容 |
 | --- | --- |
-| 0..1 | `55 AA` |
-| 2..17 | `x, y, z, w`，4 个 float32 四元数分量 |
-| 18 | 字节 0..17 累加后取低 8 位，接收必须校验 |
+| `logs/` | [日志模块](auto-aim/tools/logger.cpp)同时把消息写到终端和按时间命名的日志文件。 |
+| `records/` | 录制器创建的本地目录，同一次录制的 `.avi` 和 `.txt` 使用相同的文件名主体。 |
 
-发送共 16 字节：
+这两个目录都相对于**进程工作目录**。例如，工作目录是仓库根目录时，日志写在 `logs/`；工作目录是 `auto-aim/` 时，日志写在 `auto-aim/logs/`。这些输出由 [.gitignore](.gitignore) 排除，克隆仓库后看不到本机的历史日志和录像。
 
-| 偏移 | 内容 |
-| --- | --- |
-| 0..2 | `AA 55 01` |
-| 3..4 | control，int16，0/1 |
-| 5..6 | shoot，int16，0/1 |
-| 7..10 | yaw，float32，弧度 |
-| 11..14 | pitch，float32，弧度 |
-| 15 | 字节 2..14 累加后取低 8 位 |
+## 项目来源
 
-接收帧只有姿态，因此弹速来自 YAML 的 `bullet_speed`（m/s），默认 23，必须改成实际测量值。当前帧没有电控模式或敌方颜色，敌方颜色来自 `enemy_color`；主程序持续运行自瞄。`auto_fire` 决定是否发送开火请求，正式开火仍需 C 板配合。
-
-串口配置键为 `serial_port`、`baudrate`、`serial_timeout_ms`、`receive_frame_size`、`max_imu_age_ms`。支持旧配置中的 `can_interface` 作为串口路径，但已经不使用 CAN ID。启动未收到姿态会报超时；运行中姿态断流会在等待超时后停止本帧控制并发送取消指令。超过 `max_imu_age_ms`（默认 100 ms）的旧姿态拒绝使用。四元数模长必须位于 0.8 到 1.2，再做归一化，过滤零值、NaN 和明显损坏的数据。
-
-累加校验可过滤部分损坏帧，但没有 CRC、序号或电控时间戳，仍无法检测所有错误或准确还原采样时刻。后续增加这些字段必须同步修改电控固件。发送侧检查完整写入，但写入成功只说明字节已交给系统，不代表电控已经接收或执行。当前电控解析函数未接入云台和射击任务；接入时必须设置启用条件和指令超时保护。
-
-无需硬件的 USART 测试：
-
-```bash
-python3 tests/cboard_serial_test.py ./build_clean/cboard_serial_probe
-```
-
-测试覆盖 18/19 字节格式、各位置分片、大批量积压、噪声、无效四元数、坏接收校验、发送字节/校验、旧姿态拒绝和断流超时。虚拟串口不模拟实际线路的干扰、USB 转串口断连和电控执行，实板仍需验证。
-
-## 导航接口
-
-USART C 板接口始终保留。原开源 `io/ros2/` 导航接口也保留，但默认不编译，避免实车自瞄依赖 ROS2。
-
-```bash
-cmake -S . -B build_nav -DBUILD_ROS2_NAV=ON
-```
-
-该选项需要 ROS2 和 `sp_msgs`，只构建 `nav_ros2` 库，不会自动连接进 `standard`。当前工程的两个导航订阅函数已被原有修改改成返回空列表；保留这些修改供后续核对，尚未验证导航功能。若导航数据实际走 USART，需要先提供 C 板对应字段协议，再接入，不能用这份 ROS2 接口替代。
-
-## 本次整理与验证
-
-移出能量机关、全向多相机感知、无人机/哨兵入口、MPC、多线程自瞄变体、其他相机驱动、独立云台/IMU 驱动，以及旧构建和日志。保留 Git 历史和原作者许可证。
-
-修复主程序重复发送和未接入射击判断、USART 未对齐数值读写、接收缓冲区越界、无效四元数以及姿态断流无限等待。射击判断补充 pitch 容差；弹速改为明确配置。
-
-验证：当前机器上完整构建通过；虚拟串口验证分片/噪声接收、零四元数拒绝、发送帧字节和校验、姿态超时通过；无窗口离线回放 31 帧运行通过。回放出现过目标发散日志，跟踪参数和精度仍需后续检查。尚未完成海康实拍、实板 USART、导航或实弹验证。
-
-整理前源码与参数备份：`/tmp/sp_vision_before_cleanup_20261010.tar.gz`。移出的文件（含旧运行产物）：`/tmp/sp_vision_removed_20261010/`。这两处位于临时目录，可能被系统清理；Git 中已跟踪内容仍可从历史恢复，用户给出的原 ZIP 保持不变。
-
-导航 USB 与视觉 USART 双链路移植、Windows 裸板验收和小电脑部署见 [navigation/README.md](navigation/README.md)。
+本项目基于 [同济 SuperPower 的 sp_vision_25](https://github.com/TongjiSuperPower/sp_vision_25) 整理，沿用 [MIT 许可证](LICENSE)。
