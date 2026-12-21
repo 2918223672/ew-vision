@@ -41,6 +41,7 @@ if(BUILD_ROS2_AUTO_AIM)
 
   add_executable(standard src/standard.cpp)
   target_link_libraries(standard auto_aim tools io)
+  ament_target_dependencies(standard rclcpp sensor_msgs)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cboard_comm_test.cpp")

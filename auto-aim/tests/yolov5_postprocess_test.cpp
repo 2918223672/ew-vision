@@ -11,7 +11,7 @@
 
 int main()
 {
-  auto_aim::YOLOV5 detector("configs/standard3.yaml", false);
+  auto_aim::YOLOV5 detector("configs/sentry_step1.yaml", false);
   cv::Mat output = cv::Mat::zeros(2, 22, CV_32F);
   for (int row = 0; row < output.rows; ++row) {
     output.at<float>(row, 0) = 100;
@@ -80,7 +80,7 @@ int main()
     std::filesystem::temp_directory_path() /
     ("yolov5-roi-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
      ".yaml");
-  auto config = YAML::LoadFile("configs/standard3.yaml");
+  auto config = YAML::LoadFile("configs/sentry_step1.yaml");
   config["use_roi"] = true;
   config["use_traditional"] = false;
   {

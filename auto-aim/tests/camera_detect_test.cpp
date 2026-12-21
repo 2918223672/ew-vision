@@ -12,7 +12,7 @@
 
 const std::string keys =
   "{help h usage ? |                        | 输出命令行参数说明 }"
-  "{@config-path   | configs/standard3.yaml | yaml配置文件的路径}"
+  "{@config-path   | configs/sentry_step1.yaml | yaml配置文件的路径}"
   "{tradition t    |  false                 | 是否使用传统方法识别}"
   "{display d      |  true                  | 是否显示检测画面}";
 

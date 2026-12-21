@@ -5,6 +5,7 @@
 #include <tuple>
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -21,6 +22,11 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   auto yaml = YAML::LoadFile(config_path);
   enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue;
   max_frame_gap_ = yaml["max_frame_gap"].as<double>(0.1);
+  min_detect_count_ = yaml["min_detect_count"].as<int>();
+  detect_window_size_ = yaml["detect_window_size"].as<int>(min_detect_count_);
+  if (detect_window_size_ <= 0 || min_detect_count_ <= 0 ||
+      min_detect_count_ > detect_window_size_)
+    throw std::invalid_argument("min_detect_count must be within detect_window_size");
   max_angular_speed_ = yaml["max_angular_speed"].as<double>(0.0);
   const auto ekf = yaml["ekf"];
   if (ekf) {
@@ -55,7 +61,6 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     normal_center_z_ = geometry["reference_center_z"].as<double>();
     max_armor_height_error_ = geometry["max_armor_height_error"].as<double>(0.0);
   }
-  min_detect_count_ = yaml["min_detect_count"].as<int>();
   max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();
 }
 
@@ -66,6 +71,7 @@ void Tracker::reset()
   state_ = "lost";
   detect_count_ = 0;
   temp_lost_count_ = 0;
+  detect_history_.clear();
   invalid_coast_count_ = 0;
 }
 
@@ -136,16 +142,26 @@ void Tracker::state_machine(bool found)
     if (!found) return;
 
     state_ = "detecting";
-    detect_count_ = 1;
+    detect_count_ = 0;
+    detect_history_.clear();
   }
 
-  else if (state_ == "detecting") {
-    if (found) {
-      detect_count_++;
-      if (detect_count_ >= min_detect_count_) state_ = "tracking";
-    } else {
+  if (state_ == "detecting") {
+    detect_history_.push_back(found);
+    if (found) ++detect_count_;
+
+    if (detect_history_.size() > static_cast<std::size_t>(detect_window_size_)) {
+      if (detect_history_.front()) --detect_count_;
+      detect_history_.pop_front();
+    }
+
+    if (detect_count_ >= min_detect_count_) {
+      state_ = "tracking";
       detect_count_ = 0;
-      state_ = "lost";
+      detect_history_.clear();
+    } else if (detect_count_ == 0 &&
+               detect_history_.size() >= static_cast<std::size_t>(detect_window_size_)) {
+      reset();
     }
   }
 

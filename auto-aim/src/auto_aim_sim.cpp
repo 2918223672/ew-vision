@@ -28,7 +28,7 @@ using namespace std::chrono_literals;
 
 const std::string keys =
   "{help h usage ? | | 输出命令行参数说明}"
-  "{@config-path | configs/standard3.yaml | 实车 YAML 配置文件路径}"
+  "{@config-path | configs/sim.yaml | 仿真 YAML 配置文件路径}"
   "{channel | default | 仿真器 IPC 通道}"
   "{display | true | 显示检测画面}"
   "{max-frames | 0 | 处理指定帧数后退出，0 表示持续运行}"

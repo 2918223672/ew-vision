@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 #include <chrono>
+#include <deque>
 #include <list>
 #include <string>
 
@@ -29,10 +30,12 @@ private:
   Solver & solver_;
   Color enemy_color_;
   double max_frame_gap_;
+  int detect_window_size_;
   int min_detect_count_;
   int max_temp_lost_count_;
   int detect_count_;
   int temp_lost_count_;
+  std::deque<bool> detect_history_;
   bool fixed_normal_geometry_ = false;
   double max_spatial_error_ = 0;
   double relative_spatial_error_ = 0;
