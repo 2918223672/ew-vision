@@ -1,30 +1,33 @@
 #include "detector.hpp"
 
 #include <fmt/chrono.h>
-#include <yaml-cpp/yaml.h>
 
 #include <filesystem>
 
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
+#include "tools/yaml.hpp"
 //检测器: 负责从图片中找出装甲板的位置
 namespace auto_aim
 {
 Detector::Detector(const std::string & config_path, bool debug)
-: classifier_(config_path), debug_(debug)
+: Detector(tools::load(config_path), debug)
 {
-  auto yaml = YAML::LoadFile(config_path);
+}
 
-  threshold_ = yaml["threshold"].as<double>();
-  max_angle_error_ = yaml["max_angle_error"].as<double>() / 57.3;  // degree to rad
-  min_lightbar_ratio_ = yaml["min_lightbar_ratio"].as<double>();
-  max_lightbar_ratio_ = yaml["max_lightbar_ratio"].as<double>();
-  min_lightbar_length_ = yaml["min_lightbar_length"].as<double>();
-  min_armor_ratio_ = yaml["min_armor_ratio"].as<double>();
-  max_armor_ratio_ = yaml["max_armor_ratio"].as<double>();
-  max_side_ratio_ = yaml["max_side_ratio"].as<double>();
-  min_confidence_ = yaml["min_confidence"].as<double>();
-  max_rectangular_error_ = yaml["max_rectangular_error"].as<double>() / 57.3;  // degree to rad
+Detector::Detector(const YAML::Node & yaml, bool debug)
+: classifier_(yaml), debug_(debug)
+{
+  threshold_ = tools::read<double>(yaml, "threshold");
+  max_angle_error_ = tools::read<double>(yaml, "max_angle_error") / 57.3;  // degree to rad
+  min_lightbar_ratio_ = tools::read<double>(yaml, "min_lightbar_ratio");
+  max_lightbar_ratio_ = tools::read<double>(yaml, "max_lightbar_ratio");
+  min_lightbar_length_ = tools::read<double>(yaml, "min_lightbar_length");
+  min_armor_ratio_ = tools::read<double>(yaml, "min_armor_ratio");
+  max_armor_ratio_ = tools::read<double>(yaml, "max_armor_ratio");
+  max_side_ratio_ = tools::read<double>(yaml, "max_side_ratio");
+  min_confidence_ = tools::read<double>(yaml, "min_confidence");
+  max_rectangular_error_ = tools::read<double>(yaml, "max_rectangular_error") / 57.3;  // degree to rad
 
   save_path_ = "patterns";
   std::filesystem::create_directory(save_path_);

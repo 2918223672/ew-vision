@@ -3,11 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <numeric>
+#include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
-
-#include <Eigen/Cholesky>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -19,19 +18,14 @@ Target::Target(
   Eigen::VectorXd P0_dig)
 : name(armor.name),
   armor_type(armor.type),
-  jumped(false),
-  last_id(0),
-  update_count_(0),
+  priority(armor.priority),
   armor_num_(armor_num),
-  t_(t),
-  is_switch_(false),
-  is_converged_(false),
-  switch_count_(0)
+  created_at_(t),
+  t_(t)
 {
   auto r = radius;
-  priority = armor.priority;
-  const Eigen::VectorXd & xyz = armor.xyz_in_world;
-  const Eigen::VectorXd & ypr = armor.ypr_in_world;
+  const auto & xyz = armor.xyz_in_world;
+  const auto & ypr = armor.ypr_in_world;
 
   // 旋转中心的坐标
   auto center_x = xyz[0] + r * std::cos(ypr[0]);
@@ -181,10 +175,8 @@ void Target::fuse_models()
     delta[6] = tools::limit_rad(delta[6]);
     ekf_.P.noalias() += source.second * (source.first->P + delta * delta.transpose());
   }
-  ekf_.data = model_probability_[0] >= model_probability_[1] ? cv_.data : ca_.data;
   ekf_.data["imm_cv_probability"] = model_probability_[0];
   ekf_.data["imm_ca_probability"] = model_probability_[1];
-  ekf_.last_nis = model_probability_[0] * cv_.last_nis + model_probability_[1] * ca_.last_nis;
 }
 
 void Target::fix_normal_geometry(
@@ -251,6 +243,13 @@ void Target::set_angular_acceleration_variance(double variance)
   angular_acceleration_variance_ = variance;
 }
 
+void Target::set_single_plate_spin_threshold(double speed)
+{
+  if (!std::isfinite(speed) || speed < 0.0)
+    throw std::invalid_argument("single-plate spin threshold must be finite and non-negative");
+  single_plate_spin_threshold_ = speed;
+}
+
 void Target::set_armor_yaw_noise(double base_variance, double distance_scale)
 {
   if (!std::isfinite(base_variance) || base_variance <= 0.0 ||
@@ -272,88 +271,107 @@ void Target::set_imm_parameters(
   ca_jerk_variance_ = ca_jerk_variance;
 }
 
-bool Target::update(const Armor & armor)
+bool Target::update(const Armor & armor) { return update_frame({armor}); }
+
+bool Target::update_frame(
+  const std::vector<std::reference_wrapper<const Armor>> & observations,
+  std::vector<PlateMatch> * matches)
 {
-  // 装甲板匹配
-  int id = -1;
-  auto min_angle_error = 1e10;
-  const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
+  if (matches) matches->clear();
+  if (observations.empty() || armor_num_ <= 0) return false;
 
-  std::vector<std::pair<Eigen::Vector4d, int>> xyza_i_list;
-  for (int i = 0; i < armor_num_; i++) {
-    xyza_i_list.push_back({xyza_list[i], i});
+  struct Candidate
+  {
+    int id;
+    double distance;
+    double bearing;
+    const Armor * observation = nullptr;
+    double score = std::numeric_limits<double>::infinity();
+  };
+
+  // 整帧共用更新前的预测，仍取离原点最近的三块板参与匹配。
+  const auto predicted = armor_xyza_list();
+  std::vector<Candidate> candidates;
+  candidates.reserve(predicted.size());
+  for (int id = 0; id < armor_num_; ++id) {
+    const auto ypd = tools::xyz2ypd(predicted[id].head(3));
+    candidates.push_back({id, ypd[2], ypd[0]});
   }
+  std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
+    return std::tie(a.distance, a.id) < std::tie(b.distance, b.id);
+  });
+  if (candidates.size() > 3) candidates.resize(3);
 
-  std::sort(
-    xyza_i_list.begin(), xyza_i_list.end(),
-    [](const std::pair<Eigen::Vector4d, int> & a, const std::pair<Eigen::Vector4d, int> & b) {
-      Eigen::Vector3d ypd1 = tools::xyz2ypd(a.first.head(3));
-      Eigen::Vector3d ypd2 = tools::xyz2ypd(b.first.head(3));
-      return ypd1[2] < ypd2[2];
-    });
+  for (const Armor & armor : observations) {
+    if (
+      !armor.xyz_in_world.allFinite() || !armor.ypd_in_world.allFinite() ||
+      armor.ypd_in_world[2] <= 0 || !std::isfinite(armor.ypr_in_world[0]))
+      continue;
 
-  // 取最近的候选装甲板参与关联。
-  const double spatial_gate =
-    max_spatial_error_ + relative_spatial_error_ * armor.ypd_in_world[2];
-  for (int i = 0; i < std::min(3, armor_num_); i++) {
-    const auto & xyza = xyza_i_list[i].first;
-    Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
-    const auto angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
-                             std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd[0]));
-    const auto position_error = (armor.xyz_in_world - xyza.head(3)).norm();
-    const auto yaw_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3]));
-    if (max_spatial_error_ > 0 && position_error > spatial_gate) continue;
-    if (max_association_yaw_error_ > 0 && yaw_error > max_association_yaw_error_) continue;
-    const auto error = max_spatial_error_ > 0 ?
-      position_error / spatial_gate +
-        (max_association_yaw_error_ > 0 ? yaw_error / max_association_yaw_error_ : 0.0) :
-      angle_error;
+    const double depth_gate = max_spatial_error_ + relative_spatial_error_ * armor.ypd_in_world[2];
+    const Eigen::Vector3d line_of_sight = armor.xyz_in_world.normalized();
+    Candidate * best = nullptr;
+    double best_score = std::numeric_limits<double>::infinity();
+    for (auto & candidate : candidates) {
+      const auto & xyza = predicted[candidate.id];
+      const double yaw_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3]));
+      if (max_association_yaw_error_ > 0 && yaw_error > max_association_yaw_error_) continue;
 
-    if (error < min_angle_error) {
-      id = xyza_i_list[i].second;
-      min_angle_error = error;
+      double score;
+      if (max_spatial_error_ > 0) {
+        // 远处 PnP 的深度误差更大，只沿视线放宽范围，保留横向区分邻板的能力。
+        const Eigen::Vector3d delta = armor.xyz_in_world - xyza.head(3);
+        const double depth = delta.dot(line_of_sight);
+        const double lateral = (delta - depth * line_of_sight).norm();
+        score = std::hypot(lateral / max_spatial_error_, depth / depth_gate);
+        if (score > 1.0) continue;
+        if (max_association_yaw_error_ > 0) score += yaw_error / max_association_yaw_error_;
+      } else {
+        score = yaw_error + std::abs(tools::limit_rad(armor.ypd_in_world[0] - candidate.bearing));
+      }
+      if (score < best_score) {
+        best = &candidate;
+        best_score = score;
+      }
+    }
+
+    // 争用同一板号时只保留误差最小的观测，避免把重复检测硬分给邻板。
+    if (best && best_score < best->score) {
+      best->observation = &armor;
+      best->score = best_score;
     }
   }
 
-  if (id < 0) return false;
-
-  if (id != 0) jumped = true;
-
-  if (id != last_id) {
-    is_switch_ = true;
-  } else {
-    is_switch_ = false;
+  // 只数关联去重后留下的板。双板、低速和还没确认过换板的轨迹沿用原观测噪声。
+  const bool single_spin = single_plate_spin_threshold_ > 0 && jumped && armor_num_ == 4 &&
+    std::abs(ekf_.x[7]) >= single_plate_spin_threshold_ &&
+    std::count_if(candidates.begin(), candidates.end(),
+                  [](const Candidate & c) { return c.observation != nullptr; }) == 1;
+  bool updated = false;
+  for (const auto & candidate : candidates) {
+    const int id = candidate.id;
+    double face_variance_scale = 1.0;
+    if (!candidate.observation ||
+        !update_ypda(*candidate.observation, id, single_spin, face_variance_scale))
+      continue;
+    if (matches) {
+      matches->emplace_back(id, *candidate.observation, ekf_.last_nis);
+      matches->back().face_variance_scale = face_variance_scale;
+    }
+    if (id != 0) jumped = true;
+    is_switch_ = id != last_id;
+    if (is_switch_) ++switch_count_;
+    last_id = id;
+    ++update_count_;
+    updated = true;
   }
-
-  if (is_switch_) switch_count_++;
-
-  last_id = id;
-  update_count_++;
-
-  update_ypda(armor, id);
-  return true;
+  if (!updated) ekf_.invalidate_innovation();
+  return updated;
 }
 
-void Target::update_ypda(const Armor & armor, int id)
+bool Target::update_ypda(
+  const Armor & armor, int id, bool single_spin, double & face_variance_scale)
 {
-  update_model(cv_, armor, id);
-  update_model(ca_, armor, id);
-  const double cv_log_weight = std::log(std::max(model_probability_[0], 1e-12)) +
-                               cv_.data["imm_log_likelihood"];
-  const double ca_log_weight = std::log(std::max(model_probability_[1], 1e-12)) +
-                               ca_.data["imm_log_likelihood"];
-  const double max_log_weight = std::max(cv_log_weight, ca_log_weight);
-  model_probability_[0] = std::exp(std::max(-700.0, cv_log_weight - max_log_weight));
-  model_probability_[1] = std::exp(std::max(-700.0, ca_log_weight - max_log_weight));
-  fuse_models();
-  if (max_angular_speed_ > 0)
-    ekf_.x[7] = std::clamp(ekf_.x[7], -max_angular_speed_, max_angular_speed_);
-  apply_fixed_geometry();
-}
-
-void Target::update_model(tools::ExtendedKalmanFilter & filter, const Armor & armor, int id)
-{
-  const Eigen::MatrixXd H = h_jacobian(filter.x, id);
   const auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
   const auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
   const double yaw_variance = armor_yaw_distance_scale_ >= 0.0 ?
@@ -361,48 +379,65 @@ void Target::update_model(tools::ExtendedKalmanFilter & filter, const Armor & ar
       armor.ypd_in_world[2] * armor.ypd_in_world[2] :
     std::log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2;
   const Eigen::VectorXd R_diagonal{
-    {4e-3, 4e-3, std::log(std::abs(delta_angle) + 1) + 1,
-     yaw_variance}};
-  const Eigen::MatrixXd R = R_diagonal.asDiagonal();
+    {4e-3, 4e-3, std::log(std::abs(delta_angle) + 1) + 1, yaw_variance}};
+  Eigen::MatrixXd R = R_diagonal.asDiagonal();
   const Eigen::VectorXd z{{armor.ypd_in_world[0], armor.ypd_in_world[1],
-                            armor.ypd_in_world[2], armor.ypr_in_world[0]}};
-  auto h = [&](const Eigen::VectorXd & state) -> Eigen::Vector4d {
-    const Eigen::Vector3d xyz = h_armor_xyz(state, id);
-    const Eigen::Vector3d ypd = tools::xyz2ypd(xyz);
+                           armor.ypd_in_world[2], armor.ypr_in_world[0]}};
+  const auto residual = [&](const Eigen::VectorXd & state) {
+    const auto ypd = tools::xyz2ypd(h_armor_xyz(state, id));
     const auto angle = tools::limit_rad(state[6] + id * 2 * CV_PI / armor_num_);
-    return {ypd[0], ypd[1], ypd[2], angle};
+    return Eigen::Vector4d{tools::limit_rad(z[0] - ypd[0]), tools::limit_rad(z[1] - ypd[1]),
+                          z[2] - ypd[2], tools::limit_rad(z[3] - angle)};
   };
-  auto subtract = [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) {
-    Eigen::VectorXd residual = a - b;
-    residual[0] = tools::limit_rad(residual[0]);
-    residual[1] = tools::limit_rad(residual[1]);
-    residual[3] = tools::limit_rad(residual[3]);
-    return residual;
-  };
-  const Eigen::VectorXd residual = subtract(z, h(filter.x));
-  const Eigen::MatrixXd innovation = H * filter.P * H.transpose() + R;
-  Eigen::LLT<Eigen::MatrixXd> llt(innovation);
-  if (llt.info() == Eigen::Success && residual.allFinite()) {
-    const Eigen::VectorXd whitened = llt.matrixL().solve(residual);
-    const double log_det = 2.0 * llt.matrixL().toDenseMatrix().diagonal().array().log().sum();
-    const double log_likelihood = -0.5 *
-      (4.0 * std::log(2.0 * CV_PI) + log_det + whitened.squaredNorm());
-    filter.data["imm_log_likelihood"] = std::isfinite(log_likelihood) ? log_likelihood : -700.0;
-  } else {
-    filter.data["imm_log_likelihood"] = -700.0;
+
+  // NIS 仍用原始观测噪声，避免降权掩盖异常。两套模型共用同一份调整后的 R。
+  const auto innovation = residual(ekf_.x);
+  const auto stats = ekf_.innovation(innovation, h_jacobian(ekf_.x, id), R);
+  if (single_spin) {
+    // 正对附近单板朝向容易解到另一侧。超过一个标准差才降低朝向权重，
+    // 标准差最多翻倍，保留位置约束和真实减速、反转时的纠偏能力。
+    const double predicted_face = tools::limit_rad(delta_angle - innovation[3]);
+    if (std::abs(predicted_face) < CV_PI / 6) {
+      face_variance_scale = std::clamp(tools::square(innovation[3]) / yaw_variance, 1.0, 4.0);
+      R(3, 3) *= face_variance_scale;
+    }
   }
-  filter.update(z, H, R, h, subtract);
-  if (max_angular_speed_ > 0)
-    filter.x[7] = std::clamp(filter.x[7], -max_angular_speed_, max_angular_speed_);
+  auto cv_next = cv_.prepare_update(residual(cv_.x), h_jacobian(cv_.x, id), R);
+  auto ca_next = ca_.prepare_update(residual(ca_.x), h_jacobian(ca_.x, id), R);
+  if (!stats || !cv_next || !ca_next) {
+    ekf_.invalidate_innovation();
+    return false;
+  }
+  const auto commit = [&](tools::ExtendedKalmanFilter & filter,
+                          tools::ExtendedKalmanFilter::Update & next, double probability) {
+    filter.x = std::move(next.x);
+    filter.P = std::move(next.P);
+    if (max_angular_speed_ > 0)
+      filter.x[7] = std::clamp(filter.x[7], -max_angular_speed_, max_angular_speed_);
+    return std::log(std::max(probability, 1e-12)) + next.innovation.log_likelihood;
+  };
+  const double cv_log_weight = commit(cv_, *cv_next, model_probability_[0]);
+  const double ca_log_weight = commit(ca_, *ca_next, model_probability_[1]);
+  const double max_log_weight = std::max(cv_log_weight, ca_log_weight);
+  model_probability_[0] = std::exp(std::max(-700.0, cv_log_weight - max_log_weight));
+  model_probability_[1] = std::exp(std::max(-700.0, ca_log_weight - max_log_weight));
+  const Eigen::VectorXd previous_state = ekf_.x;
+  fuse_models();
+  apply_fixed_geometry();
+  Eigen::VectorXd correction = ekf_.x - previous_state;
+  correction[6] = tools::limit_rad(correction[6]);
+  ekf_.record_innovation(*stats, correction.norm());
+  return true;
 }
 
-Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }
+const Eigen::VectorXd & Target::ekf_x() const { return ekf_.x; }
 
 const tools::ExtendedKalmanFilter & Target::ekf() const { return ekf_; }
 
 std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 {
   std::vector<Eigen::Vector4d> _armor_xyza_list;
+  _armor_xyza_list.reserve(armor_num_);
 
   for (int i = 0; i < armor_num_; i++) {
     auto angle = tools::limit_rad(ekf_.x[6] + i * 2 * CV_PI / armor_num_);

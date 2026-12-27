@@ -16,15 +16,19 @@ namespace io
 class HikRobot : public CameraBase
 {
 public:
-  HikRobot(double exposure_ms, double gain, const std::string & vid_pid);
+  HikRobot(double exposure_ms, double gain, const std::string & vid_pid, bool reconnect = true);
   ~HikRobot() override;
   void read(cv::Mat & img, std::chrono::steady_clock::time_point & timestamp) override;
+  bool read_for(
+    cv::Mat & img, std::chrono::steady_clock::time_point & timestamp,
+    std::chrono::milliseconds timeout, CameraMetadata * metadata = nullptr) override;
 
 private:
   struct CameraData
   {
     cv::Mat img;
     std::chrono::steady_clock::time_point timestamp;
+    CameraMetadata metadata;
   };
 
   double exposure_us_;
@@ -33,11 +37,11 @@ private:
   std::thread daemon_thread_;
   std::atomic<bool> daemon_quit_;
 
-  void * handle_;
+  void * handle_ = nullptr;
   std::thread capture_thread_;
-  std::atomic<bool> capturing_;
-  std::atomic<bool> capture_quit_;
-  tools::ThreadSafeQueue<CameraData> queue_;
+  std::atomic<bool> capturing_{false};
+  std::atomic<bool> capture_quit_{false};
+  tools::ThreadSafeQueue<CameraData, true> queue_;
 
   int vid_, pid_;
 

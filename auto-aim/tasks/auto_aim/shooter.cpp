@@ -1,42 +1,63 @@
 #include "shooter.hpp"
 
-#include <yaml-cpp/yaml.h>
-
 #include <algorithm>
 #include <cmath>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
+#include "tools/yaml.hpp"
 //planner / aimer / shooter: 负责根据目标的运动轨迹，预测未来的位置，并决定云台该如何转动，以及何时触发发射。
 namespace auto_aim
 {
 Shooter::Shooter(const std::string & config_path)
+: Shooter(tools::load(config_path))
 {
-  auto yaml = YAML::LoadFile(config_path);
-  first_tolerance_ = yaml["first_tolerance"].as<double>() / 57.3;    // degree to rad
-  second_tolerance_ = yaml["second_tolerance"].as<double>() / 57.3;  // degree to rad
-  judge_distance_ = yaml["judge_distance"].as<double>();
-  spin_tolerance_ = yaml["spin_tolerance"].as<double>(0.0) / 57.3;
-  spin_moving_tolerance_ = yaml["spin_moving_tolerance"].as<double>(0.0) / 57.3;
-  spin_speed_threshold_ = yaml["spin_speed_threshold"].as<double>(0.0);
-  auto_fire_ = yaml["auto_fire"].as<bool>();
+}
+
+Shooter::Shooter(const YAML::Node & yaml)
+{
+  first_tolerance_ = tools::read<double>(yaml, "first_tolerance") / 57.3;    // degree to rad
+  second_tolerance_ = tools::read<double>(yaml, "second_tolerance") / 57.3;  // degree to rad
+  judge_distance_ = tools::read<double>(yaml, "judge_distance");
+  spin_tolerance_ = tools::read<double>(yaml, "spin_tolerance", 0.0) / 57.3;
+  spin_moving_tolerance_ = tools::read<double>(yaml, "spin_moving_tolerance", 0.0) / 57.3;
+  spin_speed_threshold_ = tools::read<double>(yaml, "spin_speed_threshold", 0.0);
+  auto_fire_ = tools::read<bool>(yaml, "auto_fire");
+  if (first_tolerance_ < 0 || second_tolerance_ < 0 || judge_distance_ < 0 ||
+      spin_tolerance_ < 0 || spin_moving_tolerance_ < 0 || spin_speed_threshold_ < 0)
+    throw std::invalid_argument("Invalid shooter distance, speed or tolerance");
+}
+
+void Shooter::reset()
+{
+  observed_translation_ = false;
+  target_identity_.reset();
 }
 
 bool Shooter::shoot(
   const io::Command & command, const auto_aim::Aimer & aimer,
-  const std::list<auto_aim::Target> & targets, const Eigen::Vector3d & gimbal_pos)
+  const Target * tracked, const Eigen::Vector3d & gimbal_pos)
 {
-  if (!command.control || targets.empty() || !auto_fire_) return false;
+  if (!tracked) {
+    reset();
+    return false;
+  }
+  if (target_identity_ != tracked->identity()) {
+    reset();
+    target_identity_ = tracked->identity();
+  }
+  if (!command.control || command.limited() || !auto_fire_) return false;
 
-  auto target_x = targets.front().ekf_x()[0];
-  auto target_y = targets.front().ekf_x()[2];
+  const auto & target_state = tracked->ekf_x();
+  const auto target_x = target_state[0];
+  const auto target_y = target_state[2];
   auto tolerance = std::sqrt(tools::square(target_x) + tools::square(target_y)) > judge_distance_
                      ? second_tolerance_
                      : first_tolerance_;
-  if (std::hypot(targets.front().ekf_x()[1], targets.front().ekf_x()[3]) > 0.8)
+  if (std::hypot(target_state[1], target_state[3]) > 0.8)
     observed_translation_ = true;
   if (spin_tolerance_ > 0 &&
-      std::abs(targets.front().ekf_x()[7]) >= spin_speed_threshold_)
+      std::abs(target_state[7]) >= spin_speed_threshold_)
     tolerance = std::min(
       tolerance, observed_translation_ && spin_moving_tolerance_ > 0 ?
                    spin_moving_tolerance_ : spin_tolerance_);

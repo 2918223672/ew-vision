@@ -18,8 +18,7 @@ t_camera2gimbal: [0.27258210230270075, -0.019069259281636403, 0.0268639321534866
 
 #####-----cboard参数-----#####
 serial_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_305F35873034-if00"
-serial_protocol: "master_machine_v1"
+serial_protocol: master_machine_v2
 baudrate: 115200
 serial_timeout_ms: 1000
 max_imu_age_ms: 100
-receive_frame_size: 19

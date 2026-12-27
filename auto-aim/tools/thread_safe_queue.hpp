@@ -1,11 +1,14 @@
 #ifndef TOOLS__THREAD_SAFE_QUEUE_HPP
 #define TOOLS__THREAD_SAFE_QUEUE_HPP
 
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <mutex>
 #include <queue>
+#include <stdexcept>
+#include <utility>
 
 namespace tools
 {
@@ -17,13 +20,15 @@ public:
     size_t max_size, std::function<void(void)> full_handler = [] {})
   : max_size_(max_size), full_handler_(full_handler)
   {
+    if (!max_size) throw std::invalid_argument("Queue capacity must be positive");
   }
 
-  void push(const T & value)
+  void push(T value)
   {
     std::unique_lock<std::mutex> lock(mutex_);
 
     if (queue_.size() >= max_size_) {
+      ++dropped_count_;
       if (PopWhenFull) {
         queue_.pop();
       } else {
@@ -32,7 +37,7 @@ public:
       }
     }
 
-    queue_.push(value);
+    queue_.push(std::move(value));
     not_empty_condition_.notify_all();
   }
 
@@ -47,8 +52,21 @@ public:
       return;
     }
 
-    value = queue_.front();
+    value = std::move(queue_.front());
     queue_.pop();
+  }
+
+  // 在同一把锁下取出元素和累计丢弃数，避免把后续帧的覆盖计入当前帧。
+  bool pop_for(
+    T & value, std::chrono::milliseconds timeout, std::size_t * dropped_count = nullptr)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!not_empty_condition_.wait_for(lock, timeout, [this] { return !queue_.empty(); }))
+      return false;
+    value = std::move(queue_.front());
+    queue_.pop();
+    if (dropped_count) *dropped_count = dropped_count_;
+    return true;
   }
 
   T pop()
@@ -59,7 +77,7 @@ public:
 
     T value = std::move(queue_.front());
     queue_.pop();
-    return std::move(value);
+    return value;
   }
 
   T front()
@@ -104,6 +122,7 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable not_empty_condition_;
   std::function<void(void)> full_handler_;
+  std::size_t dropped_count_ = 0;
 };
 
 }  // namespace tools

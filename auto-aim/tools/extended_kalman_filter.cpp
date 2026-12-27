@@ -1,6 +1,8 @@
 #include "extended_kalman_filter.hpp"
 
-#include <numeric>
+#include <algorithm>
+#include <cmath>
+#include <utility>
 
 #include "tools/logger.hpp"
 //卡尔曼滤波 (EKF)理解它是如何根据目标过去的位置，预测出子弹飞行到目标所需的时间后，目标会在哪里的。
@@ -11,15 +13,6 @@ ExtendedKalmanFilter::ExtendedKalmanFilter(
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> x_add)
 : x(x0), P(P0), I(Eigen::MatrixXd::Identity(x0.rows(), x0.rows())), x_add(x_add)
 {
-  data["residual_yaw"] = 0.0;
-  data["residual_pitch"] = 0.0;
-  data["residual_distance"] = 0.0;
-  data["residual_angle"] = 0.0;
-  data["nis"] = 0.0;
-  data["nees"] = 0.0;
-  data["nis_fail"] = 0.0;
-  data["nees_fail"] = 0.0;
-  data["recent_nis_failures"] = 0.0;
 }
 
 Eigen::VectorXd ExtendedKalmanFilter::predict(const Eigen::MatrixXd & F, const Eigen::MatrixXd & Q)
@@ -57,88 +50,86 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   std::function<Eigen::VectorXd(const Eigen::VectorXd &)> h,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract)
 {
-  if (!x.allFinite() || !P.allFinite() || !z.allFinite() || !H.allFinite() || !R.allFinite()) {
-    static bool logged_nonfinite_input = false;
-    if (!logged_nonfinite_input) {
-      logged_nonfinite_input = true;
-      tools::logger()->error(
-        "[EKF] non-finite input: x={} P={} z={} H={} R={}", x.allFinite(), P.allFinite(),
-        z.allFinite(), H.allFinite(), R.allFinite());
-    }
-    return x;
-  }
-
-  Eigen::VectorXd x_prior = x;
-  const Eigen::MatrixXd innovation = H * P * H.transpose() + R;
-  if (!innovation.allFinite()) {
-    static bool logged_nonfinite_innovation = false;
-    if (!logged_nonfinite_innovation) {
-      logged_nonfinite_innovation = true;
-      tools::logger()->error("[EKF] non-finite innovation covariance; x={} P={} H={} R={}",
-                             x.allFinite(), P.allFinite(), H.allFinite(), R.allFinite());
-    }
-    return x;
-  }
-  Eigen::MatrixXd K = P * H.transpose() * innovation.inverse();
-  if (!K.allFinite()) {
-    static bool logged_nonfinite_gain = false;
-    if (!logged_nonfinite_gain) {
-      logged_nonfinite_gain = true;
-      tools::logger()->error(
-        "[EKF] non-finite Kalman gain; S_finite={}", innovation.allFinite());
-    }
-    return x;
-  }
-
-  // Stable Compution of the Posterior Covariance
-  // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
-  P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
-
-  x = x_add(x, K * z_subtract(z, h(x)));
-  if (!x.allFinite() || !P.allFinite()) {
-    static bool logged_nonfinite_update = false;
-    if (!logged_nonfinite_update) {
-      logged_nonfinite_update = true;
-      tools::logger()->error(
-        "[EKF] non-finite after update: x={} P={} z={} K={}", x.allFinite(), P.allFinite(),
-        z.allFinite(), K.allFinite());
-    }
-  }
-
-  /// 卡方检验
-  Eigen::VectorXd residual = z_subtract(z, h(x));
-  // 新增检验
-  Eigen::MatrixXd S = H * P * H.transpose() + R;
-  double nis = residual.transpose() * S.inverse() * residual;
-  double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
-
-  // 卡方检验阈值（自由度=4，取置信水平95%）
-  constexpr double nis_threshold = 0.711;
-  constexpr double nees_threshold = 0.711;
-
-  if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
-  if (nees > nees_threshold) nees_count_++, data["nees_fail"] = 1;
-  total_count_++;
-  last_nis = nis;
-
-  recent_nis_failures.push_back(nis > nis_threshold ? 1 : 0);
-
-  if (recent_nis_failures.size() > window_size) {
-    recent_nis_failures.pop_front();
-  }
-
-  int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
-  double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
-
-  data["residual_yaw"] = residual[0];
-  data["residual_pitch"] = residual[1];
-  data["residual_distance"] = residual[2];
-  data["residual_angle"] = residual[3];
-  data["nis"] = nis;
-  data["nees"] = nees;
-  data["recent_nis_failures"] = recent_rate;
-
+  invalidate_innovation();
+  if (H.cols() != x.size() || H.rows() != z.size() || !x.allFinite() || !z.allFinite()) return x;
+  const Eigen::VectorXd predicted = h(x);
+  if (predicted.size() != z.size() || !predicted.allFinite()) return x;
+  auto next = prepare_update(z_subtract(z, predicted), H, R);
+  if (!next) return x;
+  record_innovation(next->innovation, (next->x - x).norm());
+  x = std::move(next->x);
+  P = std::move(next->P);
   return x;
 }
 
+std::optional<ExtendedKalmanFilter::Innovation> ExtendedKalmanFilter::innovation(
+  const Eigen::VectorXd & residual, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R,
+  Eigen::MatrixXd * gain) const
+{
+  const auto n = residual.size();
+  if (n == 0 || H.rows() != n || H.cols() != x.size() || R.rows() != n || R.cols() != n ||
+      P.rows() != x.size() || P.cols() != x.size() || !residual.allFinite() || !x.allFinite() ||
+      !P.allFinite() || !H.allFinite() || !R.allFinite())
+    return std::nullopt;
+
+  // 创新、增益和模型似然共用更新前的 S 和一次 Cholesky 分解。
+  const Eigen::MatrixXd pht = P * H.transpose();
+  const Eigen::MatrixXd S = H * pht + R;
+  if (!S.allFinite()) return std::nullopt;
+  const Eigen::LLT<Eigen::MatrixXd> llt(S);
+  if (llt.info() != Eigen::Success) return std::nullopt;
+
+  const double nis = llt.matrixL().solve(residual).squaredNorm();
+  const double log_det = 2.0 * llt.matrixLLT().diagonal().array().log().sum();
+  const double log_likelihood = -0.5 * (n * std::log(2.0 * std::acos(-1.0)) + log_det + nis);
+  if (!std::isfinite(log_likelihood)) return std::nullopt;
+  if (gain) {
+    *gain = llt.solve(pht.transpose()).transpose();
+    if (!gain->allFinite()) return std::nullopt;
+  }
+  return Innovation{residual, nis, log_likelihood};
+}
+
+std::optional<ExtendedKalmanFilter::Update> ExtendedKalmanFilter::prepare_update(
+  const Eigen::VectorXd & residual, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R) const
+{
+  Eigen::MatrixXd K;
+  auto stats = innovation(residual, H, R, &K);
+  if (!stats || !x_add) return std::nullopt;
+  const Eigen::VectorXd correction = K * residual;
+  if (!correction.allFinite()) return std::nullopt;
+  Eigen::VectorXd next_x = x_add(x, correction);
+  // Joseph 形式允许固定几何状态对应的 P 行列为零。
+  const Eigen::MatrixXd A = I - K * H;
+  Eigen::MatrixXd next_P = A * P * A.transpose() + K * R * K.transpose();
+  if (!next_x.allFinite() || !next_P.allFinite()) return std::nullopt;
+  return Update{std::move(next_x), std::move(next_P), std::move(*stats)};
+}
+
+void ExtendedKalmanFilter::invalidate_innovation()
+{
+  data["nis_valid"] = 0;
+  data["nis_fail"] = 0;
+  data["update_correction_norm"] = 0;
+}
+
+void ExtendedKalmanFilter::record_innovation(const Innovation & stats, double correction_norm)
+{
+  last_nis = stats.nis;
+  data["nis"] = last_nis;
+  data["nis_valid"] = 1;
+  data["update_correction_norm"] = correction_norm;
+  // 只有四维 YPDA 观测使用这组阈值和残差名称。
+  if (stats.residual.size() != 4) return;
+  const bool failed = last_nis > NIS_THRESHOLD_95_DOF_4;
+  recent_nis_failures.push_back(failed);
+  if (recent_nis_failures.size() > window_size) recent_nis_failures.pop_front();
+  const auto failures = std::count(recent_nis_failures.begin(), recent_nis_failures.end(), 1);
+  data["recent_nis_failures"] = static_cast<double>(failures) / recent_nis_failures.size();
+  data["nis_fail"] = failed;
+  data["residual_yaw"] = stats.residual[0];
+  data["residual_pitch"] = stats.residual[1];
+  data["residual_distance"] = stats.residual[2];
+  data["residual_angle"] = stats.residual[3];
+}
 }  // namespace tools

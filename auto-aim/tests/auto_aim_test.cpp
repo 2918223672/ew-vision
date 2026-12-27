@@ -14,6 +14,7 @@
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
+#include "tools/yaml.hpp"
 
 const std::string keys =
   "{help h usage ? |                   | 输出命令行参数说明 }"
@@ -44,23 +45,24 @@ int main(int argc, char * argv[])
   auto text_path = fmt::format("{}.txt", input_path);
   cv::VideoCapture video(video_path);
   std::ifstream text(text_path);
+  if (!video.isOpened() || !text) return 1;
 
-  auto_aim::YOLO yolo(config_path, display);
-  auto_aim::Solver solver(config_path);
-  auto_aim::Tracker tracker(config_path, solver);
-  auto_aim::Aimer aimer(config_path);
+  const auto yaml = tools::load(config_path);
+  tools::configure_logger(tools::read<std::string>(yaml, "log_directory", "logs"));
+  auto_aim::YOLO yolo(yaml, display);
+  auto_aim::Solver solver(yaml);
+  auto_aim::Tracker tracker(yaml, solver);
+  auto_aim::Aimer aimer(yaml);
 
   cv::Mat img, drawing;
   auto t0 = std::chrono::steady_clock::now();
 
-  auto_aim::Target last_target;
   io::Command last_command{false, false, 0, 0};
-  double last_t = -1;
 
   video.set(cv::CAP_PROP_POS_FRAMES, start_index);
   for (int i = 0; i < start_index; i++) {
     double t, w, x, y, z;
-    text >> t >> w >> x >> y >> z;
+    if (!(text >> t >> w >> x >> y >> z)) return 1;
   }
 
   for (int frame_count = start_index; !exiter.exit(); frame_count++) {
@@ -70,7 +72,10 @@ int main(int argc, char * argv[])
     if (img.empty()) break;
 
     double t, w, x, y, z;
-    text >> t >> w >> x >> y >> z;
+    if (!(text >> t >> w >> x >> y >> z)) {
+      tools::logger()->warn("Replay stopped at frame {} (no matching IMU record)", frame_count);
+      break;
+    }
     auto timestamp = t0 + std::chrono::microseconds(int(t * 1e6));
 
     /// 自瞄核心逻辑
@@ -81,13 +86,13 @@ int main(int argc, char * argv[])
     auto armors = yolo.detect(img, frame_count);
 
     auto tracker_start = std::chrono::steady_clock::now();
-    auto targets = tracker.track(armors, timestamp);
+    const auto * tracked = tracker.track(armors, timestamp);
 
     auto aimer_start = std::chrono::steady_clock::now();
-    auto command = aimer.aim(targets, timestamp, 27, solver.R_gimbal2world(), false);
+    auto command = aimer.aim(tracked, timestamp, 27, solver.R_gimbal2world(), false);
 
     if (
-      !targets.empty() && aimer.debug_aim_point.valid &&
+      tracked && aimer.debug_aim_point.valid &&
       std::abs(command.yaw - last_command.yaw) * 57.3 < 2)
       command.shoot = true;
 
@@ -96,7 +101,7 @@ int main(int argc, char * argv[])
 
     auto finish = std::chrono::steady_clock::now();
     tools::logger()->info(
-      "[{}] yolo: {:.1f}ms, tracker: {:.1f}ms, aimer: {:.1f}ms", frame_count,
+      "[{}] yolo: {:.4f}ms, tracker: {:.4f}ms, aimer: {:.4f}ms", frame_count,
       tools::delta_time(tracker_start, yolo_start) * 1e3,
       tools::delta_time(aimer_start, tracker_start) * 1e3,
       tools::delta_time(finish, aimer_start) * 1e3);
@@ -135,15 +140,8 @@ int main(int argc, char * argv[])
     data["cmd_yaw"] = command.yaw * 57.3;
     data["shoot"] = command.shoot;
 
-    if (!targets.empty()) {
-      auto target = targets.front();
-
-      if (last_t == -1) {
-        last_target = target;
-        last_t = t;
-        continue;
-      }
-
+    if (tracked) {
+      const auto & target = *tracked;
       std::vector<Eigen::Vector4d> armor_xyza_list;
 
       // 当前帧target更新后
@@ -162,7 +160,7 @@ int main(int argc, char * argv[])
       if (aim_point.valid) tools::draw_points(img, image_points, {0, 0, 255});
 
       // 观测器内部数据
-      Eigen::VectorXd x = target.ekf_x();
+      const auto & x = target.ekf_x();
       data["x"] = x[0];
       data["vx"] = x[1];
       data["y"] = x[2];
@@ -182,9 +180,9 @@ int main(int argc, char * argv[])
       data["residual_distance"] = target.ekf().data.at("residual_distance");
       data["residual_angle"] = target.ekf().data.at("residual_angle");
       data["nis"] = target.ekf().data.at("nis");
-      data["nees"] = target.ekf().data.at("nees");
+      data["update_correction_norm"] = target.ekf().data.at("update_correction_norm");
       data["nis_fail"] = target.ekf().data.at("nis_fail");
-      data["nees_fail"] = target.ekf().data.at("nees_fail");
+      data["nis_valid"] = target.ekf().data.at("nis_valid");
       data["recent_nis_failures"] = target.ekf().data.at("recent_nis_failures");
     }
 

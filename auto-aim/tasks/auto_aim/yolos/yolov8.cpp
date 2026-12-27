@@ -2,7 +2,6 @@
 
 #include <fmt/chrono.h>
 #include <omp.h>
-#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -11,24 +10,28 @@
 #include "tasks/auto_aim/classifier.hpp"
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
+#include "tools/yaml.hpp"
 
 namespace auto_aim
 {
 YOLOV8::YOLOV8(const std::string & config_path, bool debug)
-: classifier_(config_path), detector_(config_path), debug_(debug)
+: YOLOV8(tools::load(config_path), debug)
 {
-  auto yaml = YAML::LoadFile(config_path);
+}
 
-  model_path_ = yaml["yolov8_model_path"].as<std::string>();
-  device_ = yaml["device"].as<std::string>();
-  binary_threshold_ = yaml["threshold"].as<double>();
-  min_confidence_ = yaml["min_confidence"].as<double>();
+YOLOV8::YOLOV8(const YAML::Node & yaml, bool debug)
+: classifier_(yaml), detector_(yaml), debug_(debug)
+{
+  model_path_ = tools::read<std::string>(yaml, "yolov8_model_path");
+  device_ = tools::read<std::string>(yaml, "device");
+  binary_threshold_ = tools::read<double>(yaml, "threshold");
+  min_confidence_ = tools::read<double>(yaml, "min_confidence");
   int x = 0, y = 0, width = 0, height = 0;
   x = yaml["roi"]["x"].as<int>();
   y = yaml["roi"]["y"].as<int>();
   width = yaml["roi"]["width"].as<int>();
   height = yaml["roi"]["height"].as<int>();
-  use_roi_ = yaml["use_roi"].as<bool>();
+  use_roi_ = tools::read<bool>(yaml, "use_roi");
   roi_ = cv::Rect(x, y, width, height);
   offset_ = cv::Point2f(x, y);
 

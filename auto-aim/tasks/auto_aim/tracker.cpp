@@ -1,67 +1,96 @@
 #include "tracker.hpp"
 
-#include <yaml-cpp/yaml.h>
-
-#include <tuple>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <stdexcept>
+#include <vector>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
+#include "tools/yaml.hpp"
 //(追踪器): 负责记住目标，处理目标的短暂丢失。
 namespace auto_aim
 {
 Tracker::Tracker(const std::string & config_path, Solver & solver)
+: Tracker(tools::load(config_path), solver)
+{
+}
+
+Tracker::Tracker(const YAML::Node & yaml, Solver & solver)
 : solver_{solver},
   detect_count_(0),
   temp_lost_count_(0),
   state_{"lost"},
   last_timestamp_(std::chrono::steady_clock::now())
 {
-  auto yaml = YAML::LoadFile(config_path);
-  enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue;
-  max_frame_gap_ = yaml["max_frame_gap"].as<double>(0.1);
-  min_detect_count_ = yaml["min_detect_count"].as<int>();
-  detect_window_size_ = yaml["detect_window_size"].as<int>(min_detect_count_);
+  const auto color = tools::read<std::string>(yaml, "enemy_color");
+  if (color != "red" && color != "blue") throw std::invalid_argument("Invalid enemy_color");
+  enemy_color_ = color == "red" ? Color::red : Color::blue;
+  max_frame_gap_ = tools::read<double>(yaml, "max_frame_gap", 0.1);
+  min_detect_count_ = tools::read<int>(yaml, "min_detect_count");
+  detect_window_size_ = tools::read<int>(yaml, "detect_window_size", min_detect_count_);
   if (detect_window_size_ <= 0 || min_detect_count_ <= 0 ||
       min_detect_count_ > detect_window_size_)
     throw std::invalid_argument("min_detect_count must be within detect_window_size");
-  max_angular_speed_ = yaml["max_angular_speed"].as<double>(0.0);
+  max_angular_speed_ = tools::read<double>(yaml, "max_angular_speed", 0.0);
   const auto ekf = yaml["ekf"];
   if (ekf) {
-    imm_mode_time_constant_ = ekf["imm_mode_time_constant"].as<double>(0.35);
-    cv_acceleration_variance_ = ekf["imm_cv_acceleration_variance"].as<double>(20.0);
-    ca_jerk_variance_ = ekf["imm_ca_jerk_variance"].as<double>(300.0);
-    angular_acceleration_variance_ = ekf["angular_acceleration"].as<double>(400.0);
-    armor_yaw_noise_base_ = ekf["armor_yaw_noise_base"].as<double>(0.09);
+    imm_mode_time_constant_ = tools::read<double>(ekf, "imm_mode_time_constant", 0.35);
+    cv_acceleration_variance_ = tools::read<double>(ekf, "imm_cv_acceleration_variance", 20.0);
+    ca_jerk_variance_ = tools::read<double>(ekf, "imm_ca_jerk_variance", 300.0);
+    angular_acceleration_variance_ = tools::read<double>(ekf, "angular_acceleration", 400.0);
+    if (tools::read<bool>(ekf, "robust_single_plate_yaw", false))
+      single_plate_spin_threshold_ = tools::read<double>(yaml, "spin_speed_threshold");
+    armor_yaw_noise_base_ = tools::read<double>(ekf, "armor_yaw_noise_base", 0.09);
     if (ekf["armor_yaw_noise_base"] || ekf["armor_yaw_distance_scale"])
-      armor_yaw_distance_scale_ = ekf["armor_yaw_distance_scale"].as<double>(0.0);
+      armor_yaw_distance_scale_ = tools::read<double>(ekf, "armor_yaw_distance_scale", 0.0);
   }
-  if (ekf && ekf["use_spatial_association"].as<bool>(false)) {
-    max_spatial_error_ = ekf["max_spatial_error"].as<double>(0.25);
-    relative_spatial_error_ = ekf["relative_spatial_error"].as<double>(0.0);
-    max_association_yaw_error_ = ekf["max_association_yaw_error"].as<double>(0.0);
+  if (ekf && ekf["armor_yaw_distance_scale"] && armor_yaw_distance_scale_ < 0)
+    throw std::invalid_argument("armor_yaw_distance_scale must be non-negative");
+  if (ekf && tools::read<bool>(ekf, "use_spatial_association", false)) {
+    max_spatial_error_ = tools::read<double>(ekf, "max_spatial_error", 0.25);
+    relative_spatial_error_ = tools::read<double>(ekf, "relative_spatial_error", 0.0);
+    max_association_yaw_error_ = tools::read<double>(ekf, "max_association_yaw_error", 0.0);
   }
   const auto sim = yaml["sim"];
   if (sim) {
-    const auto forced_name = sim["force_armor_name"].as<std::string>("");
+    const auto forced_name = tools::read<std::string>(sim, "force_armor_name", "");
     const auto found = std::find(ARMOR_NAMES.begin(), ARMOR_NAMES.end(), forced_name);
     if (found != ARMOR_NAMES.end())
       forced_armor_name_ = static_cast<ArmorName>(std::distance(ARMOR_NAMES.begin(), found));
-    max_coast_image_error_px_ = sim["max_coast_image_error_px"].as<double>(0.0);
-    max_spin_coast_frames_ = sim["max_spin_coast_frames"].as<int>(0);
+    max_coast_image_error_px_ = tools::read<double>(sim, "max_coast_image_error_px", 0.0);
+    max_spin_coast_frames_ = tools::read<int>(sim, "max_spin_coast_frames", 0);
   }
   const auto geometry = yaml["normal_target_geometry"];
-  if (geometry && geometry["fixed"].as<bool>(false)) {
+  if (geometry && tools::read<bool>(geometry, "fixed", false)) {
     fixed_normal_geometry_ = true;
-    normal_radius_ = geometry["radius"].as<double>();
-    normal_radius_difference_ = geometry["radius_difference"].as<double>();
-    normal_height_difference_ = geometry["height_difference"].as<double>();
-    normal_center_z_ = geometry["reference_center_z"].as<double>();
-    max_armor_height_error_ = geometry["max_armor_height_error"].as<double>(0.0);
+    normal_radius_ = tools::read<double>(geometry, "radius");
+    normal_radius_difference_ = tools::read<double>(geometry, "radius_difference");
+    normal_height_difference_ = tools::read<double>(geometry, "height_difference");
+    normal_center_z_ = tools::read<double>(geometry, "reference_center_z");
+    max_armor_height_error_ = tools::read<double>(geometry, "max_armor_height_error", 0.0);
   }
-  max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();
+  max_temp_lost_count_ = tools::read<int>(yaml, "max_temp_lost_count");
+  if (max_frame_gap_ <= 0 || max_angular_speed_ < 0 || max_temp_lost_count_ < 0 ||
+      max_armor_height_error_ < 0 || max_coast_image_error_px_ < 0 || max_spin_coast_frames_ < 0)
+    throw std::invalid_argument("Invalid tracking time, speed or observation limits");
+  if (fixed_normal_geometry_ && (normal_radius_ <= 0 || normal_radius_ + normal_radius_difference_ <= 0))
+    throw std::invalid_argument("Invalid normal_target_geometry radii");
+  configure_target();  // 启动时复用 Target 的参数校验，避免首次检测到目标后才报错。
+}
+
+void Tracker::configure_target()
+{
+  target_.set_spatial_association(
+    max_spatial_error_, relative_spatial_error_, max_association_yaw_error_);
+  target_.set_max_angular_speed(max_angular_speed_);
+  target_.set_angular_acceleration_variance(angular_acceleration_variance_);
+  target_.set_single_plate_spin_threshold(single_plate_spin_threshold_);
+  if (armor_yaw_distance_scale_ >= 0.0)
+    target_.set_armor_yaw_noise(armor_yaw_noise_base_, armor_yaw_distance_scale_);
+  target_.set_imm_parameters(
+    imm_mode_time_constant_, cv_acceleration_variance_, ca_jerk_variance_);
 }
 
 std::string Tracker::state() const { return state_; }
@@ -75,20 +104,29 @@ void Tracker::reset()
   invalid_coast_count_ = 0;
 }
 
-std::list<Target> Tracker::track(
+const Target * Tracker::track(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool use_enemy_color)
 {
+  debug_.detected = armors.size();
+  debug_.detections.clear();
+  debug_.candidates = debug_.valid = 0;
+  debug_.matches.clear();
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
 
   // 时间间隔过长，说明可能发生了相机离线
   if (state_ != "lost" && dt > max_frame_gap_) {
     tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
-    state_ = "lost";
+    reset();
   }
-  // 过滤掉非我方装甲板
+  // 过滤非敌方装甲板和前哨站
   armors.remove_if([&](const auto_aim::Armor & a) {
-    return a.color != enemy_color_ || a.name == ArmorName::outpost;
+    const bool wrong_color = a.color != enemy_color_;
+    const bool outpost = a.name == ArmorName::outpost;
+    const char * decision = wrong_color ? (outpost ? "color+outpost" : "color")
+                                       : (outpost ? "outpost" : "keep");
+    debug_.detections.push_back({a.color, a.name, a.type, decision});
+    return wrong_color || outpost;
   });
   if (forced_armor_name_ != ArmorName::not_armor)
     for (auto & armor : armors)
@@ -113,27 +151,24 @@ std::list<Target> Tracker::track(
 
   state_machine(found);
 
+  if (state_ == "lost") return nullptr;
+
   // 发散检测
-  if (state_ != "lost" && target_.diverged()) {
+  if (target_.diverged()) {
     tools::logger()->debug("[Tracker] Target diverged!");
-    state_ = "lost";
-    return {};
+    reset();
+    return nullptr;
   }
 
-  // 收敛效果检测：
-  if (
-    std::accumulate(
-      target_.ekf().recent_nis_failures.begin(), target_.ekf().recent_nis_failures.end(), 0) >=
-    (0.4 * target_.ekf().window_size)) {
-    tools::logger()->debug("[Target] Bad Converge Found!");
-    state_ = "lost";
-    return {};
+  // 保留原有门槛，最近 100 次有效观测累计 40 次超限才重置。
+  const auto & filter = target_.ekf();
+  if (std::count(filter.recent_nis_failures.begin(), filter.recent_nis_failures.end(), 1) >=
+      0.4 * filter.window_size) {
+    tools::logger()->debug("[Tracker] NIS failure limit reached");
+    reset();
+    return nullptr;
   }
-
-  if (state_ == "lost") return {};
-
-  std::list<Target> targets = {target_};
-  return targets;
+  return &target_;
 }
 
 void Tracker::state_machine(bool found)
@@ -181,7 +216,7 @@ void Tracker::state_machine(bool found)
       state_ = "tracking";
     } else {
       temp_lost_count_++;
-      if (temp_lost_count_ > max_temp_lost_count_) state_ = "lost";
+      if (temp_lost_count_ > max_temp_lost_count_) reset();
     }
   }
 }
@@ -192,6 +227,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
 
   auto candidate = armors.begin();
   for (; candidate != armors.end(); ++candidate) {
+    ++debug_.candidates;
     if (solver_.solve(*candidate) && valid_observation(*candidate)) break;
   }
   if (candidate == armors.end()) return false;
@@ -213,7 +249,8 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   }
 
   else {
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
+    // 四板车的半径和半径差各按 10 cm 初始标准差估计，仍允许后续观测修正。
+    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 0.01, 0.01, 1}};
     target_ = Target(armor, t, 0.2, 4, P0_dig);
     if (
       fixed_normal_geometry_ &&
@@ -225,15 +262,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
           std::abs(armor.xyz_in_world.z() - normal_center_z_));
   }
 
-  target_.set_spatial_association(
-    max_spatial_error_, relative_spatial_error_, max_association_yaw_error_);
-  target_.set_max_angular_speed(max_angular_speed_);
-  target_.set_angular_acceleration_variance(angular_acceleration_variance_);
-  if (armor_yaw_distance_scale_ >= 0.0)
-    target_.set_armor_yaw_noise(armor_yaw_noise_base_, armor_yaw_distance_scale_);
-  target_.set_imm_parameters(
-    imm_mode_time_constant_, cv_acceleration_variance_, ca_jerk_variance_);
+  configure_target();
   invalid_coast_count_ = 0;
+  debug_.valid = 1;
+  debug_.matches.emplace_back(target_.last_id, armor);
 
   return true;
 }
@@ -242,22 +274,13 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 {
   target_.predict(t);
 
-  int found_count = 0;
-  for (const auto & armor : armors) {
-    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
-    found_count++;
-  }
-
-  if (found_count == 0) return false;
-
-  bool solved_any = false;
+  std::vector<std::reference_wrapper<const Armor>> observations;
+  observations.reserve(armors.size());
   bool visually_consistent = false;
-  const auto predicted_armors = target_.armor_xyza_list();
+  const auto predicted_armors = max_coast_image_error_px_ > 0 ? target_.armor_xyza_list() :
+    std::vector<Eigen::Vector4d>{};
   for (auto & armor : armors) {
-    if (
-      armor.name != target_.name || armor.type != target_.armor_type
-    )
-      continue;
+    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
 
     if (max_coast_image_error_px_ > 0) {
       for (const auto & predicted : predicted_armors) {
@@ -272,17 +295,17 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
       }
     }
 
-    if (!solver_.solve(armor) || !valid_observation(armor)) continue;
-
-    solved_any = target_.update(armor) || solved_any;
+    ++debug_.candidates;
+    if (solver_.solve(armor) && valid_observation(armor)) observations.emplace_back(armor);
   }
 
-  if (solved_any) {
+  debug_.valid = observations.size();
+  if (target_.update_frame(observations, &debug_.matches)) {
     invalid_coast_count_ = 0;
     return true;
   }
   if (!visually_consistent) return false;
-  const auto state = target_.ekf_x();
+  const auto & state = target_.ekf_x();
   const bool nearly_stationary = std::hypot(state[1], state[3]) < 0.15 &&
                                 std::abs(state[7]) < 0.5;
   if (nearly_stationary || invalid_coast_count_ < max_spin_coast_frames_) {

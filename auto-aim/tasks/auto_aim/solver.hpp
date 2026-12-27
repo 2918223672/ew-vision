@@ -1,6 +1,8 @@
 #ifndef AUTO_AIM__SOLVER_HPP
 #define AUTO_AIM__SOLVER_HPP
 
+#include <yaml-cpp/yaml.h>
+
 #include <Eigen/Dense>  // 必须在opencv2/core/eigen.hpp上面
 #include <Eigen/Geometry>
 #include <opencv2/core/eigen.hpp>
@@ -13,6 +15,7 @@ class Solver
 {
 public:
   explicit Solver(const std::string & config_path);
+  explicit Solver(const YAML::Node & yaml);
 
   Eigen::Matrix3d R_gimbal2world() const;
 

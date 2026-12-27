@@ -71,8 +71,8 @@ t_camera2gimbal: [0.094969301833534511, 0.095006290298006682, 0.0509870662917566
 
 #####-----cboard参数-----#####
 serial_port: "/dev/rm_serial"
+serial_protocol: master_machine_v2
 baudrate: 115200
 bullet_speed: 23.0
 serial_timeout_ms: 1000
 max_imu_age_ms: 100
-receive_frame_size: 19

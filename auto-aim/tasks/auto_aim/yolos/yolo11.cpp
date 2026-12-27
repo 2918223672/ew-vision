@@ -1,30 +1,33 @@
 #include "yolo11.hpp"
 
 #include <fmt/chrono.h>
-#include <yaml-cpp/yaml.h>
 
 #include <filesystem>
 
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
+#include "tools/yaml.hpp"
 
 namespace auto_aim
 {
 YOLO11::YOLO11(const std::string & config_path, bool debug)
-: debug_(debug), detector_(config_path, false)
+: YOLO11(tools::load(config_path), debug)
 {
-  auto yaml = YAML::LoadFile(config_path);
+}
 
-  model_path_ = yaml["yolo11_model_path"].as<std::string>();
-  device_ = yaml["device"].as<std::string>();
-  binary_threshold_ = yaml["threshold"].as<double>();
-  min_confidence_ = yaml["min_confidence"].as<double>();
+YOLO11::YOLO11(const YAML::Node & yaml, bool debug)
+: debug_(debug), detector_(yaml, false)
+{
+  model_path_ = tools::read<std::string>(yaml, "yolo11_model_path");
+  device_ = tools::read<std::string>(yaml, "device");
+  binary_threshold_ = tools::read<double>(yaml, "threshold");
+  min_confidence_ = tools::read<double>(yaml, "min_confidence");
   int x = 0, y = 0, width = 0, height = 0;
   x = yaml["roi"]["x"].as<int>();
   y = yaml["roi"]["y"].as<int>();
   width = yaml["roi"]["width"].as<int>();
   height = yaml["roi"]["height"].as<int>();
-  use_roi_ = yaml["use_roi"].as<bool>();
+  use_roi_ = tools::read<bool>(yaml, "use_roi");
   roi_ = cv::Rect(x, y, width, height);
   offset_ = cv::Point2f(x, y);
 

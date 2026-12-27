@@ -3,9 +3,12 @@
 
 #include <spdlog/spdlog.h>
 
+#include <string>
+
 namespace tools
 {
 std::shared_ptr<spdlog::logger> logger();
+void configure_logger(const std::string & directory);
 
 }  // namespace tools
 

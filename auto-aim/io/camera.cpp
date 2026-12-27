@@ -1,5 +1,6 @@
 #include "camera.hpp"
 
+#include <cmath>
 #include <stdexcept>
 
 #include "hikrobot/hikrobot.hpp"
@@ -8,19 +9,25 @@
 namespace io
 {
 Camera::Camera(const std::string & config_path)
+: Camera(tools::load(config_path))
 {
-  auto yaml = tools::load(config_path);
+}
+
+Camera::Camera(const YAML::Node & yaml)
+{
   auto camera_name = tools::read<std::string>(yaml, "camera_name");
   auto exposure_ms = tools::read<double>(yaml, "exposure_ms");
 
   if (camera_name == "hikrobot") {
     auto gain = tools::read<double>(yaml, "gain");
     auto vid_pid = tools::read<std::string>(yaml, "vid_pid");
+    if (!(exposure_ms > 0) || !std::isfinite(exposure_ms) || !std::isfinite(gain) || gain < 0)
+      throw std::invalid_argument("Invalid exposure_ms or gain");
     camera_ = std::make_unique<HikRobot>(exposure_ms, gain, vid_pid);
   }
 
   else {
-    throw std::runtime_error("Unknow camera_name: " + camera_name + "!");
+    throw std::runtime_error("Unknown camera_name: " + camera_name + "!");
   }
 }
 

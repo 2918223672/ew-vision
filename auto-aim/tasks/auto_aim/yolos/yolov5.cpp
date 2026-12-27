@@ -1,7 +1,6 @@
 #include "yolov5.hpp"
 
 #include <fmt/chrono.h>
-#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <cmath>
@@ -11,25 +10,29 @@
 
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
+#include "tools/yaml.hpp"
 
 namespace auto_aim
 {
 YOLOV5::YOLOV5(const std::string & config_path, bool debug)
-: debug_(debug), detector_(config_path, false)
+: YOLOV5(tools::load(config_path), debug)
 {
-  auto yaml = YAML::LoadFile(config_path);
+}
 
-  model_path_ = yaml["yolov5_model_path"].as<std::string>();
-  device_ = yaml["device"].as<std::string>();
-  binary_threshold_ = yaml["threshold"].as<double>();
-  min_confidence_ = yaml["min_confidence"].as<double>();
+YOLOV5::YOLOV5(const YAML::Node & yaml, bool debug)
+: debug_(debug), detector_(yaml, false)
+{
+  model_path_ = tools::read<std::string>(yaml, "yolov5_model_path");
+  device_ = tools::read<std::string>(yaml, "device");
+  binary_threshold_ = tools::read<double>(yaml, "threshold");
+  min_confidence_ = tools::read<double>(yaml, "min_confidence");
   const auto refinement = yaml["yolo_refinement"];
   if (refinement) {
-    refine_enabled_ = refinement["enabled"].as<bool>(false);
-    max_refine_rois_ = refinement["max_rois"].as<int>(2);
-    proposal_confidence_ = refinement["proposal_confidence"].as<double>(0.35);
-    min_number_confidence_ = refinement["min_number_confidence"].as<double>(0.3);
-    min_number_margin_ = refinement["min_number_margin"].as<double>(0.1);
+    refine_enabled_ = tools::read<bool>(refinement, "enabled", false);
+    max_refine_rois_ = tools::read<int>(refinement, "max_rois", 2);
+    proposal_confidence_ = tools::read<double>(refinement, "proposal_confidence", 0.35);
+    min_number_confidence_ = tools::read<double>(refinement, "min_number_confidence", 0.3);
+    min_number_margin_ = tools::read<double>(refinement, "min_number_margin", 0.1);
   }
   auto probability = [](double value) { return std::isfinite(value) && value >= 0 && value <= 1; };
   if (
@@ -44,8 +47,8 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
   y = yaml["roi"]["y"].as<int>();
   width = yaml["roi"]["width"].as<int>();
   height = yaml["roi"]["height"].as<int>();
-  use_roi_ = yaml["use_roi"].as<bool>();
-  use_traditional_ = yaml["use_traditional"].as<bool>();
+  use_roi_ = tools::read<bool>(yaml, "use_roi");
+  use_traditional_ = tools::read<bool>(yaml, "use_traditional");
   roi_ = cv::Rect(x, y, width, height);
   offset_ = cv::Point2f(x, y);
 

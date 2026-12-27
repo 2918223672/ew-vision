@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <fstream>
 #include <fmt/core.h>
+#include <iostream>
 #include <list>
-#include <memory>
 #include <opencv2/opencv.hpp>
 #include <stdexcept>
 #include <string>
@@ -15,14 +15,11 @@
 #include <vector>
 
 #include "io/sim_client.hpp"
-#include "tasks/auto_aim/aimer.hpp"
-#include "tasks/auto_aim/shooter.hpp"
-#include "tasks/auto_aim/solver.hpp"
-#include "tasks/auto_aim/tracker.hpp"
-#include "tasks/auto_aim/yolo.hpp"
+#include "tasks/auto_aim/frame_processor.hpp"
 #include "tools/exiter.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
+#include "tools/yaml.hpp"
 
 using namespace std::chrono_literals;
 
@@ -110,10 +107,11 @@ int main(int argc, char * argv[])
   const bool stop_on_kill = cli.get<bool>("stop-on-kill");
   const int expected_health = cli.get<int>("expected-health");
   const bool diagnostics = cli.get<bool>("diagnostics");
-  const auto yaml = YAML::LoadFile(config_path);
   const auto channel = cli.get<std::string>("channel");
 
   try {
+    const auto yaml = tools::load(config_path);
+    tools::configure_logger(tools::read<std::string>(yaml, "log_directory", "logs"));
     tools::Exiter exiter;
     std::ofstream trace;
     const auto trace_path = cli.get<std::string>("trace");
@@ -121,12 +119,10 @@ int main(int argc, char * argv[])
       trace.open(trace_path);
       if (!trace) throw std::runtime_error("Cannot open trace file: " + trace_path);
     }
+    auto_aim::FrameProcessor pipeline(yaml);
+    auto & solver = pipeline.solver;
+    const auto & aimer = pipeline.aimer;
     io::SimClient client(channel);
-    auto_aim::YOLO detector(config_path, false);
-    auto_aim::Solver solver(config_path);
-    std::unique_ptr<auto_aim::Tracker> tracker;
-    std::unique_ptr<auto_aim::Aimer> aimer;
-    std::unique_ptr<auto_aim::Shooter> shooter;
     auto next_report = std::chrono::steady_clock::now();
     int processed_frames = 0;
     int detected_frames = 0;
@@ -171,9 +167,7 @@ int main(int argc, char * argv[])
           camera.at("R_camera2gimbal").get<std::vector<double>>(),
           camera.at("t_camera2gimbal").get<std::vector<double>>());
         solver.set_R_gimbal2imubody(Eigen::Matrix3d::Identity());
-        tracker = std::make_unique<auto_aim::Tracker>(config_path, solver);
-        aimer = std::make_unique<auto_aim::Aimer>(config_path);
-        shooter = std::make_unique<auto_aim::Shooter>(config_path);
+        pipeline.reset();
         tools::logger()->info(
           "Simulator context synchronized: channel={}, session={}, camera={}x{}", channel,
           frame.metadata.at("session_id").get<std::string>(), frame.bgr.cols, frame.bgr.rows);
@@ -210,10 +204,10 @@ int main(int argc, char * argv[])
           current_health, maximum_health, initial_fired, initial_hit);
       }
 
-      solver.set_R_gimbal2world(frame.gimbal_to_world);
       const auto processing_start = std::chrono::steady_clock::now();
-      auto armors = detector.detect(frame.bgr, frame_count);
-      auto targets = tracker->track(armors, frame.timestamp);
+      auto result = pipeline.observe(frame.bgr, frame.timestamp, frame.gimbal_to_world, frame_count);
+      const auto & armors = result.armors;
+      const auto * tracked = result.target;
       client.refresh_state();
       const double processing_delay =
         std::clamp(client.state_sim_time() - frame.sim_time, 0.0, 0.5);
@@ -224,22 +218,21 @@ int main(int argc, char * argv[])
       const auto & current_gimbal = client.state().at("gimbal");
       const Eigen::Vector3d gimbal_pos{
         current_gimbal.at("yaw").get<double>(), current_gimbal.at("pitch").get<double>(), 0.0};
-      auto command = aimer->aim(
-        targets, aim_timestamp, frame.bullet_speed, solver.R_gimbal2world(), false);
+      pipeline.decide(result, aim_timestamp, frame.bullet_speed, gimbal_pos, false);
+      const auto & command = result.command;
       command_yaw_step = std::abs(tools::limit_rad(previous_command.yaw - command.yaw));
       gimbal_yaw_error = std::abs(tools::limit_rad(gimbal_pos[0] - previous_command.yaw));
       gimbal_pitch_error = std::abs(tools::limit_rad(gimbal_pos[1] - previous_command.pitch));
-      command.shoot = shooter->shoot(command, *aimer, targets, gimbal_pos);
-      if (diagnostics && command.shoot && !targets.empty()) {
-        const auto state = targets.front().ekf_x();
-        const auto aim = aimer->debug_aim_point.xyza;
+      if (diagnostics && command.shoot && tracked != nullptr) {
+        const auto & state = tracked->ekf_x();
+        const auto aim = aimer.debug_aim_point.xyza;
         tools::logger()->info(
           "SHOT_INPUT sim={:.3f}s recognized={} expected={} plate_id={} visible_plate_ids={} "
           "center=({:.3f},{:.3f},{:.3f}) velocity=({:.3f},{:.3f},"
           "{:.3f}) armor_yaw={:.3f} angular_speed={:.3f} aim=({:.3f},{:.3f},{:.3f}) "
           "command=({:.3f},{:.3f}) gimbal=({:.3f},{:.3f}) delay={:.1f}ms",
           frame.sim_time, detection_labels(armors),
-          frame.metadata.at("appearance").value("robot", "unknown"), targets.front().last_id,
+          frame.metadata.at("appearance").value("robot", "unknown"), tracked->last_id,
           visible_plate_ids(frame.metadata), state[0], state[2], state[4], state[1], state[3],
           state[5], state[6], state[7], aim[0], aim[1], aim[2], command.yaw, command.pitch,
           gimbal_pos[0], gimbal_pos[1], processing_delay * 1e3);
@@ -252,19 +245,22 @@ int main(int argc, char * argv[])
           {"frame", frame_count}, {"frame_time", frame.sim_time},
           {"session", frame.metadata.at("session_id")},
           {"processing_delay", processing_delay},
+          {"detection_ms", result.timings.detection_ms},
+          {"tracking_ms", result.timings.tracking_ms},
+          {"aim_ms", result.timings.aim_ms}, {"shoot_ms", result.timings.shoot_ms},
           {"processing_wall_ms", std::chrono::duration<double, std::milli>(
              std::chrono::steady_clock::now() - processing_start).count()},
           {"capture_timing", frame.metadata.value("capture_timing", nlohmann::json::object())},
           {"frame_gimbal", frame.metadata.at("gimbal")},
           {"truth_camera_armors", frame.metadata.at("camera").at("armors")},
           {"detected", armors.size()}, {"recognized", detection_labels(armors)},
-          {"tracker_state", tracker->state()},
+          {"tracker_state", pipeline.tracker.state()},
           {"command", {{"control", command.control}, {"shoot", command.shoot},
                        {"yaw", command.yaw}, {"pitch", command.pitch}}},
-          {"fire_command", {{"valid", aimer->fire_command.control},
-                            {"yaw", aimer->fire_command.yaw},
-                            {"pitch", aimer->fire_command.pitch}}},
-          {"fire_window", aimer->debug_aim_point.valid},
+          {"fire_command", {{"valid", aimer.fire_command.control},
+                            {"yaw", aimer.fire_command.yaw},
+                            {"pitch", aimer.fire_command.pitch}}},
+          {"fire_window", aimer.debug_aim_point.valid},
           {"state_time", snapshot.at("sim_time")},
           {"shoot_state_time", shoot_state_time},
           {"shoot_gimbal", {{"yaw", gimbal_pos[0]}, {"pitch", gimbal_pos[1]}}},
@@ -281,9 +277,9 @@ int main(int argc, char * argv[])
             {"xyz", {armor.xyz_in_world.x(), armor.xyz_in_world.y(), armor.xyz_in_world.z()}},
             {"yaw", armor.ypr_in_world[0]}, {"yaw_raw", armor.yaw_raw}});
         }
-        if (!targets.empty()) {
-          const auto & target = targets.front();
-          const auto x = target.ekf_x();
+        if (tracked != nullptr) {
+          const auto & target = *tracked;
+          const auto & x = target.ekf_x();
           row["ekf"] = std::vector<double>(x.data(), x.data() + x.size());
           row["ekf_data"] = target.ekf().data;
           row["plate_id"] = target.last_id;
@@ -301,9 +297,9 @@ int main(int argc, char * argv[])
           }
         }
         if (command.control) {
-          const auto & point = aimer->debug_aim_point.xyza;
+          const auto & point = aimer.debug_aim_point.xyza;
           row["aim"] = std::vector<double>(point.data(), point.data() + point.size());
-          const auto & prediction = aimer->debug_prediction;
+          const auto & prediction = aimer.debug_prediction;
           if (prediction.valid) {
             const auto seconds = [](std::chrono::steady_clock::time_point t) {
               return std::chrono::duration<double>(t.time_since_epoch()).count();
@@ -323,10 +319,10 @@ int main(int argc, char * argv[])
       const bool target_observable = !frame.metadata.at("camera").at("armors").empty();
       observable_frames += target_observable;
       observable_detected_frames += target_observable && !armors.empty();
-      tracking_frames += !targets.empty();
+      tracking_frames += tracked != nullptr;
       control_frames += command.control;
       if (first_detection_time < 0 && !armors.empty()) first_detection_time = frame.sim_time;
-      if (first_tracking_time < 0 && !targets.empty()) first_tracking_time = frame.sim_time;
+      if (first_tracking_time < 0 && tracked != nullptr) first_tracking_time = frame.sim_time;
       if (first_control_time < 0 && command.control) first_control_time = frame.sim_time;
 
       const auto & current_state = client.state();
@@ -348,23 +344,23 @@ int main(int argc, char * argv[])
         double nis = 0;
         bool nis_failed = false;
         int armor_id = -1;
-        if (!targets.empty()) {
+        if (tracked != nullptr) {
           velocity = Eigen::Vector3d(
-            targets.front().ekf_x()[1], targets.front().ekf_x()[3],
-            targets.front().ekf_x()[7]);
-          center_z = targets.front().ekf_x()[4];
-          vertical_speed = targets.front().ekf_x()[5];
-          nis = targets.front().ekf().last_nis;
-          nis_failed = targets.front().ekf().data.at("nis_fail") > 0.5;
-          armor_id = targets.front().last_id;
+            tracked->ekf_x()[1], tracked->ekf_x()[3],
+            tracked->ekf_x()[7]);
+          center_z = tracked->ekf_x()[4];
+          vertical_speed = tracked->ekf_x()[5];
+          nis = tracked->ekf().last_nis;
+          nis_failed = tracked->ekf().data.at("nis_fail") > 0.5;
+          armor_id = tracked->last_id;
         }
         if (diagnostics)
           tools::logger()->info(
             "sim={:.2f}s detected={} tracking={} control={} fire={} hit={}/{} ({:.1f}%) "
             "delay={:.1f}ms velocity=({:.2f},{:.2f}) center_z={:.3f} vz={:.3f} "
             "angular_speed={:.2f} recognized={} expected={} plate_id={} visible_plate_ids={} "
-            "nis={:.2f} rejected={} yaw_step={:.2f}deg gimbal_error=({:.2f},{:.2f})deg",
-            frame.sim_time, armors.size(), targets.size(), command.control, command.shoot,
+            "nis={:.2f} nis_over_threshold={} yaw_step={:.2f}deg gimbal_error=({:.2f},{:.2f})deg",
+            frame.sim_time, armors.size(), static_cast<int>(tracked != nullptr), command.control, command.shoot,
             stats.value("hit", 0), stats.value("resolved", 0),
             stats.value("hit_rate", 0.0) * 100.0, processing_delay * 1e3, velocity[0], velocity[1],
             center_z, vertical_speed, velocity[2], detection_labels(armors),
@@ -376,7 +372,7 @@ int main(int argc, char * argv[])
           tools::logger()->info(
             "sim={:.2f}s detected={} tracking={} control={} fire={} hit={}/{} ({:.1f}%) "
             "delay={:.1f}ms",
-            frame.sim_time, armors.size(), targets.size(), command.control, command.shoot,
+            frame.sim_time, armors.size(), static_cast<int>(tracked != nullptr), command.control, command.shoot,
             stats.value("hit", 0), stats.value("resolved", 0),
             stats.value("hit_rate", 0.0) * 100.0, processing_delay * 1e3);
         next_report = std::chrono::steady_clock::now() + 1s;
@@ -449,7 +445,7 @@ int main(int argc, char * argv[])
     if (display) cv::destroyAllWindows();
     return 0;
   } catch (const std::exception & error) {
-    tools::logger()->error("auto_aim_sim stopped: {}", error.what());
+    std::cerr << "auto_aim_sim stopped: " << error.what() << std::endl;
     return 1;
   }
 }

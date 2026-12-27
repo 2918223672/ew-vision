@@ -1,5 +1,8 @@
-# enemy_color: "blue"
-enemy_color: "red"
+enemy_color: "blue"
+#enemy_color: "red"
+
+# 每帧写入同一份 .log 文件，终端仍按秒汇总。关闭后不影响跟踪和控制。
+log_aim_frames: true
 
 #####-----神经网络参数-----#####
 yolo_name: yolov5
@@ -42,27 +45,36 @@ max_rectangular_error: 25 # degree
 #####-----tracker参数-----#####
 detect_window_size: 5
 min_detect_count: 2 # 最近5帧至少检测到2帧后进入跟踪
-max_temp_lost_count: 2
+max_temp_lost_count: 5
 ekf:
   imm_mode_time_constant: 0.35
   imm_cv_acceleration_variance: 20.0   # 匀速模型 
   imm_ca_jerk_variance: 300.0          # 匀加速模型
+  use_spatial_association: true
+  robust_single_plate_yaw: true       # 旋转时降低近正面单板异常朝向的权重
+  max_spatial_error: 0.25             # 横向误差上限，单位 m
+  relative_spatial_error: 0.15        # 深度上限在横向上限基础上增加观测距离的 15%
+  max_association_yaw_error: 1.4      # 装甲板朝向误差上限，单位 rad，约 80°
 
 # 跟踪测试保护；比赛搜索流程接入前保持开启
 tracking_test:
   enabled: true
   pitch_min_deg: -14.0
-  pitch_max_deg: 15.0
+  pitch_max_deg: 30.0
   max_acquire_yaw_error_deg: 30.0
-  max_yaw_rate_deg_s: 40.0
-  max_pitch_rate_deg_s: 20.0
+  max_yaw_rate_deg_s: 120.0
+  max_pitch_rate_deg_s: 50.0
 
 #####-----aimer参数-----#####
-yaw_offset: 0 # degree -2.5  2
+yaw_offset: 1.5 # degree -2.5  2
 pitch_offset: 0 # degree 2   6.5
-comming_angle: 55 # degree  进入候选范围”
-leaving_angle: 20 # degree  离开候选范围
-decision_speed: 7 # rad/s
+comming_angle: 55 # degree  来板进入候选范围
+leaving_angle: 30 # degree  离开候选范围
+spin_speed_threshold: 2.0 # rad/s，旋转选板的独立门槛
+spin_center_aim: true # 转速 >= spin_speed_threshold 时瞄旋转中心，板转到正对时才开火
+spin_use_both_heights: true # 中心瞄准时，高低两组装甲板都参与选板
+spin_fire_half_width: 0.10 # m，中心模式下允许开火的横向半宽；0 表示永不开火
+decision_speed: 7 # rad/s，仅用于选择高低速延迟补偿
 high_speed_delay_time: 0.0 # s
 low_speed_delay_time: 0.0 # s planner use this value
 
@@ -70,7 +82,7 @@ low_speed_delay_time: 0.0 # s planner use this value
 first_tolerance: 3 # 近距离射击容差，degree
 second_tolerance: 2 # 远距离射击容差，degree
 judge_distance: 2 #距离判断阈值
-auto_fire: true   # 由自瞄控制射击；首次上车前请先确认 command 输出
+auto_fire: true   # true 允许视觉请求自动发射，false 禁止请求。修改后重启生效。
 
 camera_name: "hikrobot"
 exposure_ms: 10
@@ -92,9 +104,11 @@ t_camera2gimbal: [0.16392, -0.049, 0.13173]
 t_muzzle2gimbal: [0.20783, 0.0, 0.1096]
 
 #####-----cboard参数-----#####
+# standard 只使用 ROS 2。以下串口地址和波特率留给独立直连测试工具。
 serial_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_305F35873034-if00"
 baudrate: 115200
-serial_protocol: master_machine_v1
+# 电控 USB 三态协议，0 丢失、1 跟踪、2 保持。
+serial_protocol: master_machine_v2
 bullet_speed: 20.0 # m/s；现有接收帧没有弹速字段，需填实测值
 serial_timeout_ms: 1000
 max_imu_age_ms: 100

@@ -1,19 +1,24 @@
+#include <algorithm>
 #include <chrono>
+#include <iostream>
+#include <map>
 #include <opencv2/opencv.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <stdexcept>
+#include <string>
 #include <yaml-cpp/yaml.h>
 
+#include "aim_frame_log.hpp"
 #include "io/camera.hpp"
-#include "io/cboard.hpp"
-#include "tasks/auto_aim/aimer.hpp"
-#include "tasks/auto_aim/shooter.hpp"
-#include "tasks/auto_aim/solver.hpp"
-#include "tasks/auto_aim/tracker.hpp"
-#include "tasks/auto_aim/yolo.hpp"
+#include "io/ros_cboard.hpp"
+#include "tasks/auto_aim/frame_processor.hpp"
 #include "tools/exiter.hpp"
+#include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
+#include "tools/yaml.hpp"
+#include "tracking_guard.hpp"
 
 using namespace std::chrono_literals;
 
@@ -24,13 +29,6 @@ class CommandTelemetry
 public:
   CommandTelemetry()
   {
-    if (!rclcpp::ok()) {
-      int argc = 0;
-      char ** argv = nullptr;
-      rclcpp::init(argc, argv);
-      owns_rclcpp_context_ = true;
-    }
-
     node_ = std::make_shared<rclcpp::Node>("ew_auto_aim_telemetry");
     raw_command_pub_ =
       node_->create_publisher<sensor_msgs::msg::JointState>("/auto_aim/raw_command", 10);
@@ -38,11 +36,6 @@ public:
       node_->create_publisher<sensor_msgs::msg::JointState>("/auto_aim/cboard_command", 10);
     gimbal_feedback_pub_ =
       node_->create_publisher<sensor_msgs::msg::JointState>("/auto_aim/gimbal_feedback", 10);
-  }
-
-  ~CommandTelemetry()
-  {
-    if (owns_rclcpp_context_ && rclcpp::ok()) rclcpp::shutdown();
   }
 
   void publish_commands(const io::Command & raw, const io::Command & cboard) const
@@ -76,12 +69,31 @@ private:
     publisher->publish(msg);
   }
 
-  bool owns_rclcpp_context_{false};
   rclcpp::Node::SharedPtr node_;
   JointStatePublisher raw_command_pub_;
   JointStatePublisher cboard_command_pub_;
   JointStatePublisher gimbal_feedback_pub_;
 };
+
+void draw_aim_point(
+  cv::Mat & image, const std::list<auto_aim::Armor> & armors,
+  const auto_aim::Aimer & aimer, auto_aim::Solver & solver)
+{
+  for (const auto & armor : armors) {
+    tools::draw_points(image, armor.points, {0, 255, 0});
+  }
+
+  const auto & aim_point = aimer.debug_aim_point;
+  if (!aim_point.valid || !aim_point.xyza.allFinite()) return;
+
+  const std::vector<cv::Point3f> world_points{{
+    static_cast<float>(aim_point.xyza[0]), static_cast<float>(aim_point.xyza[1]),
+    static_cast<float>(aim_point.xyza[2])}};
+  const auto image_points = solver.world2pixel(world_points);
+  if (image_points.size() != 1) return;
+
+  tools::draw_point(image, image_points.front(), {0, 0, 255}, 6);
+}
 }  // namespace
 
 const std::string keys =
@@ -90,107 +102,172 @@ const std::string keys =
   "{@config-path | configs/sentry_step1.yaml | YAML 配置文件路径}";
 
 int main(int argc, char * argv[])
-{
+try {
   cv::CommandLineParser cli(argc, argv, keys);
   if (cli.has("help")) {
     cli.printMessage();
     return 0;
   }
+  // OpenCV 会忽略未知选项。旧的禁发参数必须在连接设备前报错，避免误用。
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg.empty() || arg.front() != '-') continue;
+    const auto option = arg.substr(0, arg.find('='));
+    if (option != "-d" && option != "--display" && option != "--d" && option != "-display")
+      throw std::invalid_argument("不支持的参数 " + arg + "，请在 YAML 中设置 auto_fire");
+  }
   const auto config_path = cli.get<std::string>(0);
   const bool display = cli.has("display");
 
+  const auto yaml = tools::load(config_path);
+  tools::configure_logger(tools::read<std::string>(yaml, "log_directory", "logs"));
+  const bool log_frames = tools::read<bool>(yaml, "log_aim_frames", false);
+  tools::logger()->info(
+    "[AimLog] protocol={} transport=ros2 tx_state_source=publisher auto_fire={}", io::RosCBoard::protocol,
+    tools::read<bool>(yaml, "auto_fire"));
+
   tools::Exiter exiter;
-  io::CBoard cboard(config_path);
-  io::Camera camera(config_path);
-  auto_aim::YOLO detector(config_path, display);
-  auto_aim::Solver solver(config_path);
-  auto_aim::Tracker tracker(config_path, solver);
-  auto_aim::Aimer aimer(config_path);
-  auto_aim::Shooter shooter(config_path);
+  auto_aim::TrackingGuard guard(yaml);
+  auto_aim::FrameProcessor pipeline(yaml, display);
+  io::RosCBoard cboard(yaml);
+  io::Camera camera(yaml);
   CommandTelemetry telemetry;
 
-  const auto yaml = YAML::LoadFile(config_path);
-  const auto tracking_test = yaml["tracking_test"];
-  const auto tracking_test_value = [&tracking_test](const char * key, double fallback) {
-    return tracking_test && tracking_test[key] ? tracking_test[key].as<double>() : fallback;
-  };
-  const bool tracking_test_enabled =
-    tracking_test && tracking_test["enabled"] && tracking_test["enabled"].as<bool>();
-  const double pitch_min = tracking_test_value("pitch_min_deg", -20.0) / 57.3;
-  const double pitch_max = tracking_test_value("pitch_max_deg", 15.0) / 57.3;
-  const double max_yaw_rate = tracking_test_value("max_yaw_rate_deg_s", 60.0) / 57.3;
-  const double max_pitch_rate = tracking_test_value("max_pitch_rate_deg_s", 30.0) / 57.3;
-  const double max_acquire_yaw_error =
-    tracking_test_value("max_acquire_yaw_error_deg", 30.0) / 57.3;
-  bool last_command_valid = false;
-  io::Command last_command{false, false, 0, 0};
-  std::chrono::steady_clock::time_point last_command_timestamp{};
-
-  while (!exiter.exit()) {
-    cv::Mat img;
-    std::chrono::steady_clock::time_point timestamp;
-    camera.read(img, timestamp);
-    if (img.empty()) {
-      const io::Command idle_command{false, false, 0, 0};
-      telemetry.publish_commands(idle_command, idle_command);
-      cboard.send(idle_command);
-      continue;
-    }
-
-    try {
-      const auto q = cboard.imu_at(timestamp - 1ms);
-      solver.set_R_gimbal2world(q);
-      auto armors = detector.detect(img);
-      auto targets = tracker.track(armors, timestamp);
-      if (tracking_test_enabled && tracker.state() != "tracking") targets.clear();
-      const auto gimbal_pos = tools::eulers(solver.R_gimbal2world(), 2, 1, 0);
-      telemetry.publish_feedback(gimbal_pos);
-      auto command =
-        aimer.aim(targets, timestamp, cboard.bullet_speed, solver.R_gimbal2world(), true);
-      const auto raw_command = command;
-
-      if (tracking_test_enabled && command.control) {
-        const double mechanical_pitch = -command.pitch;
-        bool valid = mechanical_pitch >= pitch_min && mechanical_pitch <= pitch_max;
-        if (valid && !last_command_valid) {
-          valid = std::abs(tools::limit_rad(command.yaw - gimbal_pos[0])) <=
-                  max_acquire_yaw_error;
-        } else if (valid) {
-          const double dt = tools::delta_time(timestamp, last_command_timestamp);
-          const double yaw_step = std::abs(tools::limit_rad(command.yaw - last_command.yaw));
-          const double pitch_step = std::abs(command.pitch - last_command.pitch);
-          valid = dt > 0.0 && yaw_step <= max_yaw_rate * dt &&
-                  pitch_step <= max_pitch_rate * dt;
-        }
-        if (!valid) {
-          tools::logger()->warn(
-            "Rejected tracking command: yaw={:.2f}deg pitch={:.2f}deg",
-            command.yaw * 57.3, command.pitch * 57.3);
-          // 只丢弃当前帧命令，保留跟踪状态和上次有效命令用于后续限速检查。
-          command = {false, false, 0, 0};
-        } else {
-          last_command = command;
-          last_command_timestamp = timestamp;
-          last_command_valid = true;
-        }
-      } else if (!command.control) {
-        last_command_valid = false;
-      }
-      command.shoot = shooter.shoot(command, aimer, targets, gimbal_pos);
-      telemetry.publish_commands(raw_command, command);
-      cboard.send(command);
-      if (display && cv::waitKey(1) == 'q') break;
-    } catch (const std::exception & e) {
-      const io::Command idle_command{false, false, 0, 0};
-      telemetry.publish_commands(idle_command, idle_command);
-      cboard.send(idle_command);
-      tools::logger()->warn("Auto aim frame skipped: {}", e.what());
-    }
+  using Clock = std::chrono::steady_clock;
+  constexpr auto imu_offset = 10ms;
+  if (log_frames) {
+    YAML::Emitter guard_config;
+    if (yaml["tracking_test"]) guard_config << YAML::Flow << yaml["tracking_test"];
+    tools::logger()->info(
+      "[AimLog] config={} imu_query_offset_ms={} pitch_up=negative obs_nis_init=-1 "
+      "decision_speed_rad_s={} spin_threshold_rad_s={} tracking_test={}",
+      config_path, -imu_offset.count(), yaml["decision_speed"].Scalar(),
+      pipeline.aimer.spin_threshold(),
+      guard_config.size() ? guard_config.c_str() : "disabled");
   }
+  Clock::time_point timestamp{}, latest_imu{};
+  io::CameraMetadata metadata;
+  auto next_report = Clock::now() + 1s;
+  int frames = 0;
+  int missed = 0;
+  std::map<std::string, int> reasons;
+  std::string last_error;
+  auto_aim::FrameTimings totals;
+  double imu_wait_ms = 0, send_ms = 0;
+  const auto report = [&] {
+    const auto now = Clock::now();
+    if (now < next_report) return;
+    const auto age = [now](Clock::time_point time) {
+      return time == Clock::time_point{} ? -1.0 : tools::delta_time(now, time) * 1e3;
+    };
+    const int n = std::max(frames, 1);
+    std::string counts;
+    for (const auto & [reason, count] : reasons) counts += fmt::format(" {}={}", reason, count);
+    tools::logger()->info(
+      "[Vision] frames={} missed={} frame={} device_ticks={} sdk_host_timestamp={} "
+      "host_receive_steady_ns={} queue_overwrites={} frame_age_ms={:.1f} imu_age_ms={:.1f} "
+      "mean_ms imu_wait={:.2f} detect={:.2f} track={:.3f} aim={:.3f} shoot={:.3f} send={:.3f}{}",
+      frames, missed, metadata.frame_number, metadata.device_ticks, metadata.sdk_host_timestamp,
+      std::chrono::duration_cast<std::chrono::nanoseconds>(timestamp.time_since_epoch()).count(),
+      metadata.overwrites, age(timestamp), age(latest_imu), imu_wait_ms / n, totals.detection_ms / n,
+      totals.tracking_ms / n, totals.aim_ms / n, totals.shoot_ms / n, send_ms / n, counts);
+    if (!last_error.empty()) tools::logger()->warn("Last skipped frame: {}", last_error);
+    frames = missed = 0;
+    totals = {};
+    imu_wait_ms = send_ms = 0;
+    reasons.clear();
+    last_error.clear();
+    next_report = now + 1s;
+  };
+  const auto idle = [&](const char * reason) {
+    const auto sent = cboard.send({});
+    if (rclcpp::ok()) telemetry.publish_commands({}, {});
+    guard.reset();
+    pipeline.reset();
+    if (log_frames)
+      tools::logger()->trace("[AimSkip] reason={} tx_state={} out_shoot=0", reason, int(sent));
+  };
 
-  const io::Command idle_command{false, false, 0, 0};
-  telemetry.publish_commands(idle_command, idle_command);
-  cboard.send(idle_command);
+  while (!exiter.exit() && rclcpp::ok()) {
+    cv::Mat img;
+    try {
+      const bool received = camera.read_for(img, timestamp, 100ms, &metadata);
+      if (!received || img.empty()) {
+        ++missed;
+        const char * reason = received ? "empty_frame" : "camera_timeout";
+        ++reasons[reason];
+        idle(reason);
+        report();
+        if (display && cv::waitKey(1) == 'q') break;
+        continue;
+      }
+
+      const auto imu_start = Clock::now();
+      const auto q = cboard.imu_at(timestamp - imu_offset, &latest_imu);
+      const auto imu_end = Clock::now();
+      auto result = pipeline.observe(img, timestamp, q);
+      const auto * tracked = result.target;
+      const auto state = pipeline.tracker.state();
+      const char * frame_reason = nullptr;
+      if (state != "tracking") {
+        ++reasons[state];
+        frame_reason = state.c_str();
+        result.target = nullptr;
+      }
+      const auto gimbal_pos = tools::eulers(pipeline.solver.R_gimbal2world(), 2, 1, 0);
+      // 即使跟踪器已丢失目标，异常姿态也只能走保持分支。
+      if (!gimbal_pos.allFinite()) throw std::runtime_error("Non-finite gimbal feedback");
+      telemetry.publish_feedback(gimbal_pos);
+      pipeline.decide(result, timestamp, cboard.bullet_speed, gimbal_pos, true,
+        [&](io::Command & command) {
+          const auto track_start = tracked ? std::get<2>(tracked->identity()) : Clock::time_point{};
+          if (const auto * reason = guard.apply(
+                command, gimbal_pos[0], gimbal_pos[1], timestamp, track_start)) {
+            ++reasons[reason];
+            frame_reason = reason;
+          }
+        });
+      telemetry.publish_commands(result.raw_command, result.command);
+      const auto send_start = Clock::now();
+      const auto sent = cboard.send(result.command, state == "lost");
+      if (sent == io::TrackingState::SendFailed) guard.reset();
+      send_ms += tools::delta_time(Clock::now(), send_start) * 1e3;
+      if (log_frames) {
+        // 写日志出错不能触发外层的 idle()，否则会额外发送一条空命令并清空轨迹。
+        try {
+          auto_aim::log_aim_frame(
+            metadata.frame_number, timestamp, send_start, pipeline, result, tracked, gimbal_pos,
+            frame_reason, sent);
+        } catch (const std::exception & e) {
+          tools::logger()->warn("[AimLog] frame={} error={}", metadata.frame_number, e.what());
+        }
+      }
+      imu_wait_ms += tools::delta_time(imu_end, imu_start) * 1e3;
+      ++frames;
+      totals.detection_ms += result.timings.detection_ms;
+      totals.tracking_ms += result.timings.tracking_ms;
+      totals.aim_ms += result.timings.aim_ms;
+      totals.shoot_ms += result.timings.shoot_ms;
+      if (display) {
+        auto visualization = img.clone();
+        draw_aim_point(visualization, result.armors, pipeline.aimer, pipeline.solver);
+        cv::resize(visualization, visualization, {}, 0.5, 0.5);
+        cv::imshow("detection", visualization);
+        if (cv::waitKey(1) == 'q') break;
+      }
+    } catch (const std::exception & e) {
+      ++missed;
+      ++reasons["frame_error"];
+      last_error = e.what();
+      idle("frame_error");
+      if (log_frames) tools::logger()->trace("[AimError] error={}", last_error);
+    }
+    report();
+  }
+  idle("exit");
   if (display) cv::destroyAllWindows();
   return 0;
+} catch (const std::exception & e) {
+  std::cerr << "standard stopped: " << e.what() << std::endl;
+  return 1;
 }

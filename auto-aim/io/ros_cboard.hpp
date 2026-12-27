@@ -2,17 +2,15 @@
 #define IO__ROS_CBOARD_HPP
 
 #include <Eigen/Geometry>
-#include <atomic>
+#include <yaml-cpp/yaml.h>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#include <auto_aim_interfaces/msg/target.hpp>
-#include <example_interfaces/msg/u_int8.hpp>
+#include <auto_aim_interfaces/msg/vision_command.hpp>
 #include <memory>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
-#include <sensor_msgs/msg/joint_state.hpp>
 #include <string>
 #include <thread>
 
@@ -29,23 +27,26 @@ public:
     std::chrono::steady_clock::time_point timestamp;
   };
 
+  static constexpr char protocol[] = "master_machine_v2";
   double bullet_speed;
+  explicit RosCBoard(const YAML::Node & yaml);
   explicit RosCBoard(const std::string & config_path);
   ~RosCBoard();
   RosCBoard(const RosCBoard &) = delete;
   RosCBoard & operator=(const RosCBoard &) = delete;
 
-  Eigen::Quaterniond imu_at(std::chrono::steady_clock::time_point timestamp);
-  void send(Command command) const;
+  Eigen::Quaterniond imu_at(
+    std::chrono::steady_clock::time_point timestamp,
+    std::chrono::steady_clock::time_point * latest_received = nullptr);
+  TrackingState send(Command command, bool confirmed_lost = false) const;
 
 private:
   bool owns_rclcpp_context_{false};
   rclcpp::Node::SharedPtr node_;
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
-  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr gimbal_pub_;
-  rclcpp::Publisher<example_interfaces::msg::UInt8>::SharedPtr shoot_pub_;
-  rclcpp::Publisher<auto_aim_interfaces::msg::Target>::SharedPtr target_pub_;
+  using VisionCommand = auto_aim_interfaces::msg::VisionCommand;
+  rclcpp::Publisher<VisionCommand>::SharedPtr command_pub_;
   std::thread spin_thread_;
   std::mutex mutex_;
   std::condition_variable received_;

@@ -2,19 +2,22 @@
 
 #include <libusb-1.0/libusb.h>
 
+#include <cstdint>
+#include <unordered_map>
+
 #include "tools/logger.hpp"
 
 using namespace std::chrono_literals;
 
 namespace io
 {
-HikRobot::HikRobot(double exposure_ms, double gain, const std::string & vid_pid)
-: exposure_us_(exposure_ms * 1e3), gain_(gain), queue_(1), daemon_quit_(false), vid_(-1), pid_(-1)
+HikRobot::HikRobot(double exposure_ms, double gain, const std::string & vid_pid, bool reconnect)
+: exposure_us_(exposure_ms * 1e3), gain_(gain), daemon_quit_(false), queue_(1), vid_(-1), pid_(-1)
 {
   set_vid_pid(vid_pid);
   if (libusb_init(NULL)) tools::logger()->warn("Unable to init libusb!");
 
-  daemon_thread_ = std::thread{[this] {
+  daemon_thread_ = std::thread{[this, reconnect] {
     tools::logger()->info("HikRobot's daemon thread started.");
 
     capture_start();
@@ -22,7 +25,7 @@ HikRobot::HikRobot(double exposure_ms, double gain, const std::string & vid_pid)
     while (!daemon_quit_) {
       std::this_thread::sleep_for(100ms);
 
-      if (capturing_) continue;
+      if (daemon_quit_ || capturing_ || !reconnect) continue;
 
       capture_stop();
       reset_usb();
@@ -47,8 +50,24 @@ void HikRobot::read(cv::Mat & img, std::chrono::steady_clock::time_point & times
   CameraData data;
   queue_.pop(data);
 
-  img = data.img;
+  img = std::move(data.img);
   timestamp = data.timestamp;
+}
+
+bool HikRobot::read_for(
+  cv::Mat & img, std::chrono::steady_clock::time_point & timestamp, std::chrono::milliseconds timeout,
+  CameraMetadata * metadata)
+{
+  CameraData data;
+  std::size_t overwrites;
+  if (!queue_.pop_for(data, timeout, &overwrites)) return false;
+  img = std::move(data.img);
+  timestamp = data.timestamp;
+  if (metadata) {
+    *metadata = data.metadata;
+    metadata->overwrites = overwrites;
+  }
+  return true;
 }
 
 void HikRobot::capture_start()
@@ -100,8 +119,7 @@ void HikRobot::capture_start()
 
     capturing_ = true;
 
-    MV_FRAME_OUT raw;
-    MV_CC_PIXEL_CONVERT_PARAM cvt_param;
+    MV_FRAME_OUT raw{};
 
     while (!capture_quit_) {
       std::this_thread::sleep_for(1ms);
@@ -116,38 +134,30 @@ void HikRobot::capture_start()
       }
 
       auto timestamp = std::chrono::steady_clock::now();
-      cv::Mat img(cv::Size(raw.stFrameInfo.nWidth, raw.stFrameInfo.nHeight), CV_8U, raw.pBufAddr);
-
-      cvt_param.nWidth = raw.stFrameInfo.nWidth;
-      cvt_param.nHeight = raw.stFrameInfo.nHeight;
-
-      cvt_param.pSrcData = raw.pBufAddr;
-      cvt_param.nSrcDataLen = raw.stFrameInfo.nFrameLen;
-      cvt_param.enSrcPixelType = raw.stFrameInfo.enPixelType;
-
-      cvt_param.pDstBuffer = img.data;
-      cvt_param.nDstBufferSize = img.total() * img.elemSize();
-      cvt_param.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
-
-      // ret = MV_CC_ConvertPixelType(handle_, &cvt_param);
       const auto & frame_info = raw.stFrameInfo;
-      auto pixel_type = frame_info.enPixelType;
+      const auto device_ticks = (static_cast<std::uint64_t>(frame_info.nDevTimeStampHigh) << 32) |
+                                frame_info.nDevTimeStampLow;
+      const CameraMetadata metadata{frame_info.nFrameNum, device_ticks, frame_info.nHostTimeStamp};
       cv::Mat dst_image;
       const static std::unordered_map<MvGvspPixelType, cv::ColorConversionCodes> type_map = {
         {PixelType_Gvsp_BayerGR8, cv::COLOR_BayerGR2RGB},
         {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2RGB},
         {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2RGB},
         {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2RGB}};
-      cv::cvtColor(img, dst_image, type_map.at(pixel_type));
-      img = dst_image;
-
-      queue_.push({img, timestamp});
-
+      try {
+        const cv::Mat img(frame_info.nHeight, frame_info.nWidth, CV_8U, raw.pBufAddr);
+        cv::cvtColor(img, dst_image, type_map.at(frame_info.enPixelType));
+      } catch (const std::exception & e) {
+        MV_CC_FreeImageBuffer(handle_, &raw);
+        tools::logger()->warn("HikRobot frame conversion failed: {}", e.what());
+        break;
+      }
       ret = MV_CC_FreeImageBuffer(handle_, &raw);
       if (ret != MV_OK) {
         tools::logger()->warn("MV_CC_FreeImageBuffer failed: {:#x}", ret);
         break;
       }
+      queue_.push({std::move(dst_image), timestamp, metadata});
     }
 
     capturing_ = false;
@@ -159,22 +169,23 @@ void HikRobot::capture_stop()
 {
   capture_quit_ = true;
   if (capture_thread_.joinable()) capture_thread_.join();
+  queue_.clear();
+  if (!handle_) return;
 
   unsigned int ret;
 
   ret = MV_CC_StopGrabbing(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
-    return;
   }
 
   ret = MV_CC_CloseDevice(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
-    return;
   }
 
   ret = MV_CC_DestroyHandle(handle_);
+  handle_ = nullptr;
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
     return;

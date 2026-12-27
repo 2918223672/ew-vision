@@ -1,6 +1,8 @@
 #ifndef AUTO_AIM__YOLOV8_HPP
 #define AUTO_AIM__YOLOV8_HPP
 
+#include <yaml-cpp/yaml.h>
+
 #include <list>
 #include <opencv2/opencv.hpp>
 #include <openvino/openvino.hpp>
@@ -19,6 +21,7 @@ class YOLOV8 : public YOLOBase
 {
 public:
   YOLOV8(const std::string & config_path, bool debug);
+  YOLOV8(const YAML::Node & yaml, bool debug);
 
   std::list<Armor> detect(const cv::Mat & bgr_img, int frame_count) override;
 

@@ -1,6 +1,8 @@
 #ifndef AUTO_AIM__CLASSIFIER_HPP
 #define AUTO_AIM__CLASSIFIER_HPP
 
+#include <yaml-cpp/yaml.h>
+
 #include <opencv2/opencv.hpp>
 #include <openvino/openvino.hpp>
 #include <string>
@@ -13,6 +15,7 @@ class Classifier
 {
 public:
   explicit Classifier(const std::string & config_path);
+  explicit Classifier(const YAML::Node & yaml);
 
   void classify(Armor & armor);
 

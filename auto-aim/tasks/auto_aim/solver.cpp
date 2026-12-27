@@ -1,7 +1,5 @@
 #include "solver.hpp"
 
-#include <yaml-cpp/yaml.h>
-
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -9,6 +7,7 @@
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
+#include "tools/yaml.hpp"
 //(解算器): 使用 PnP 算法将 2D 图像坐标转换为真实的 3D 物理世界坐标。
 //这需要你理解相机坐标系、云台坐标系和世界坐标系的关系。
 namespace auto_aim
@@ -28,23 +27,23 @@ const std::vector<cv::Point3f> SMALL_ARMOR_POINTS{
   {0, -SMALL_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2},
   {0, SMALL_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2}};
 
-Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3d::Identity())
+Solver::Solver(const std::string & config_path)
+: Solver(tools::load(config_path))
 {
-  auto yaml = YAML::LoadFile(config_path);
+}
 
-  auto R_gimbal2imubody_data = yaml["R_gimbal2imubody"].as<std::vector<double>>();
-  auto R_camera2gimbal_data = yaml["R_camera2gimbal"].as<std::vector<double>>();
-  auto t_camera2gimbal_data = yaml["t_camera2gimbal"].as<std::vector<double>>();
-  R_gimbal2imubody_ = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(R_gimbal2imubody_data.data());
-  R_camera2gimbal_ = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(R_camera2gimbal_data.data());
-  t_camera2gimbal_ = Eigen::Matrix<double, 3, 1>(t_camera2gimbal_data.data());
-
-  auto camera_matrix_data = yaml["camera_matrix"].as<std::vector<double>>();
-  auto distort_coeffs_data = yaml["distort_coeffs"].as<std::vector<double>>();
-  Eigen::Matrix<double, 3, 3, Eigen::RowMajor> camera_matrix(camera_matrix_data.data());
-  Eigen::Matrix<double, 1, 5> distort_coeffs(distort_coeffs_data.data());
-  cv::eigen2cv(camera_matrix, camera_matrix_);
-  cv::eigen2cv(distort_coeffs, distort_coeffs_);
+Solver::Solver(const YAML::Node & yaml) : R_gimbal2world_(Eigen::Matrix3d::Identity())
+{
+  const auto rotation = tools::read<std::vector<double>>(yaml, "R_gimbal2imubody");
+  if (rotation.size() != 9 ||
+      !std::all_of(rotation.begin(), rotation.end(), [](double x) { return std::isfinite(x); }))
+    throw std::invalid_argument("R_gimbal2imubody must contain 9 finite values");
+  R_gimbal2imubody_ = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(rotation.data());
+  set_camera_calibration(
+    tools::read<std::vector<double>>(yaml, "camera_matrix"),
+    tools::read<std::vector<double>>(yaml, "distort_coeffs"),
+    tools::read<std::vector<double>>(yaml, "R_camera2gimbal"),
+    tools::read<std::vector<double>>(yaml, "t_camera2gimbal"));
 }
 
 Eigen::Matrix3d Solver::R_gimbal2world() const { return R_gimbal2world_; }
@@ -55,7 +54,7 @@ void Solver::set_camera_calibration(
 {
   if (
     camera_matrix.size() != 9 || distort_coeffs.size() != 5 || R_camera2gimbal.size() != 9 ||
-    t_camera2gimbal.size() != 3 ||
+    t_camera2gimbal.size() != 3 || camera_matrix[0] <= 0 || camera_matrix[4] <= 0 ||
     !std::all_of(camera_matrix.begin(), camera_matrix.end(), [](double x) { return std::isfinite(x); }) ||
     !std::all_of(distort_coeffs.begin(), distort_coeffs.end(), [](double x) { return std::isfinite(x); }) ||
     !std::all_of(R_camera2gimbal.begin(), R_camera2gimbal.end(), [](double x) { return std::isfinite(x); }) ||

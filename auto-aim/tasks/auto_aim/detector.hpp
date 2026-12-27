@@ -1,6 +1,8 @@
 #ifndef AUTO_AIM__DETECTOR_HPP
 #define AUTO_AIM__DETECTOR_HPP
 
+#include <yaml-cpp/yaml.h>
+
 #include <list>
 #include <opencv2/opencv.hpp>
 #include <string>
@@ -16,6 +18,7 @@ class Detector
 {
 public:
   Detector(const std::string & config_path, bool debug = true);
+  Detector(const YAML::Node & yaml, bool debug = true);
 
   std::list<Armor> detect(const cv::Mat & bgr_img, int frame_count = -1);
 

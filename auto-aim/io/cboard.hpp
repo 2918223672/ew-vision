@@ -1,6 +1,8 @@
 #ifndef IO__CBOARD_HPP
 #define IO__CBOARD_HPP
 
+#include <yaml-cpp/yaml.h>
+
 #include <Eigen/Geometry>
 #include <atomic>
 #include <chrono>
@@ -19,6 +21,8 @@ namespace io
 class CBoard
 {
 public:
+  static constexpr char protocol[] = "master_machine_v2";
+
   struct IMUData
   {
     Eigen::Quaterniond q;
@@ -27,12 +31,18 @@ public:
 
   double bullet_speed;
   explicit CBoard(const std::string & config_path);
+  explicit CBoard(const YAML::Node & yaml);
   ~CBoard();
   CBoard(const CBoard &) = delete;
   CBoard & operator=(const CBoard &) = delete;
 
-  Eigen::Quaterniond imu_at(std::chrono::steady_clock::time_point timestamp);
-  void send(Command command) const;
+  Eigen::Quaterniond imu_at(
+    std::chrono::steady_clock::time_point timestamp,
+    std::chrono::steady_clock::time_point * latest_received = nullptr);
+  // 独占采集时取走尚未读取的原始样本。不要与 imu_at 共用同一实例。
+  std::deque<IMUData> take_imu_samples();
+  // 空命令默认保持。仅跟踪器明确进入 lost 后才允许请求巡航。
+  TrackingState send(Command command, bool confirmed_lost = false) const;
 
 private:
   std::unique_ptr<serial::Serial> serial_;
@@ -43,9 +53,6 @@ private:
   std::deque<IMUData> samples_;
   std::chrono::milliseconds timeout_{1000};
   std::chrono::milliseconds max_imu_age_{100};
-  bool seasky_ = false;
-  bool master_machine_ = false;
-  size_t receive_frame_size_ = 19;
 
   void receive_loop();
 };
