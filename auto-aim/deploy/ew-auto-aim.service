@@ -1,0 +1,20 @@
+[Unit]
+Description=EW sentry vision (ROS 2 USB bridge)
+Wants=eee-serial.service
+After=eee-serial.service
+StartLimitIntervalSec=120
+StartLimitBurst=25
+
+[Service]
+Type=simple
+Environment=ROS_DOMAIN_ID=0
+WorkingDirectory=/home/ew/Desktop/ew-vision/ew-vision/auto-aim
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && source /home/ew/text/EEEWW/install/setup.bash && exec ./build_ros2/standard configs/sentry_step1.yaml'
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=75
+KillSignal=SIGINT
+
+[Install]
+# 只由五点客户端收到本次任务的首条非零 /cmd_vel 后触发。
+WantedBy=pb-fivepoint-cmd-vel.target

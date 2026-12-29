@@ -253,7 +253,7 @@ void check_frame_log(const YAML::Node & yaml)
       blocked.find(" pre_id=") != std::string::npos && blocked.find(" pred_id=") != std::string::npos &&
       blocked.find(" pred_id=-1") == std::string::npos && blocked.find(raw) != std::string::npos &&
       blocked.find("gimbal_pitch_deg=-1.0000 reason=rate_limited tx_state=1 yaw_limited=1") !=
-        std::string::npos && blocked.find("out_shoot=0") != std::string::npos,
+        std::string::npos && blocked.find("out_shoot=0 shoot_reason=limited") != std::string::npos,
     "Missing observation, prediction, feedback or limited command in log");
   check(
     lost.find("state=temp_lost") != std::string::npos &&
@@ -264,7 +264,7 @@ void check_frame_log(const YAML::Node & yaml)
       lost.find("spin_retained=") == std::string::npos &&
       lost.find("obs_face_var_scale=") == std::string::npos &&
       lost.find("pre_id=-1 pred_id=-1 pred_valid=0 raw_control=0") != std::string::npos &&
-      lost.find("reason=temp_lost tx_state=2 yaw_limited=0 pitch_limited=0 out_shoot=0") !=
+      lost.find("reason=temp_lost tx_state=2 yaw_limited=0 pitch_limited=0 out_shoot=0 shoot_reason=no_target") !=
         std::string::npos,
     "Log retained an old plate or command during temporary loss");
 }

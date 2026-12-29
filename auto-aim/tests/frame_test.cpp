@@ -214,7 +214,9 @@ void check_spin_rebound(const YAML::Node & yaml)
       check(cmd.control && aimer.debug_prediction.converged, "Lost tracking during a spin");
       if (point.rejected_id >= 0) {
         const Eigen::Vector3d aligned(cmd.yaw, cmd.pitch, 0);
-        check(!point.valid && !shooter.shoot(cmd, aimer, &target, aligned),
+        const char * reason = nullptr;
+        check(!point.valid && !shooter.shoot(cmd, aimer, &target, aligned, &reason) &&
+                std::string(reason) == "invalid_point",
               "An out-of-window plate became valid during spin retention");
       }
       return point.armor_id;
@@ -257,23 +259,37 @@ void check_frame()
     processor.observe(cv::Mat::zeros(480, 640, CV_8UC3), now, Eigen::Quaterniond::Identity());
   const auto gimbal = Eigen::Vector3d::Zero();
   processor.decide(frame, now, 27, gimbal, false);
-  check(!frame.target && !frame.command.control && !frame.command.shoot, "Empty frame controlled");
+  check(!frame.target && !frame.command.control && !frame.command.shoot &&
+          std::string(frame.shoot_reason) == "no_target", "Empty frame controlled");
   auto_aim::Target target(4, 0, 0.2, 0);
   frame.target = &target;
   const auto prior = target.ekf_x();
   processor.decide(frame, {}, 27, gimbal, false, [](io::Command & command) { command = {}; });
   check(
     frame.raw_command.control && !frame.command.control && !frame.command.shoot &&
-      processor.aimer.debug_aim_point.valid && target.ekf_x() == prior,
+      processor.aimer.debug_aim_point.valid && target.ekf_x() == prior &&
+      std::string(frame.shoot_reason) == "no_control",
     "Guard must execute between aim and shoot without mutating the track");
   const Eigen::Vector3d aligned(frame.raw_command.yaw, frame.raw_command.pitch, 0);
   processor.decide(frame, {}, 27, aligned, false, [](io::Command & c) { c.yaw_limited = true; });
-  check(frame.command.control && !frame.command.shoot, "Shooter re-enabled a limited command");
+  check(frame.command.control && !frame.command.shoot && std::string(frame.shoot_reason) == "limited",
+        "Shooter re-enabled a limited command");
+  for (int axis : {0, 1}) {
+    auto offset = aligned;
+    offset[axis] += 1.0;
+    processor.decide(frame, {}, 27, offset, false);
+    check(!frame.command.shoot &&
+            std::string(frame.shoot_reason) == (axis ? "pitch_error" : "yaw_error"),
+          "Missing axis rejection reason");
+  }
   processor.decide(frame, {}, 27, aligned, false);
-  check(frame.command.shoot, "Shooter did not reevaluate after the transition");
+  check(frame.command.shoot && std::string(frame.shoot_reason) == "requested",
+        "Shooter did not reevaluate after the transition");
   yaml["auto_fire"] = false;
   auto_aim::Shooter disabled(yaml);
-  check(!disabled.shoot(frame.command, processor.aimer, frame.target, aligned),
+  const char * reason = nullptr;
+  check(!disabled.shoot(frame.command, processor.aimer, frame.target, aligned, &reason) &&
+          std::string(reason) == "auto_fire_off",
         "auto_fire=false must suppress requests even when aligned");
   frame.target = nullptr;
   processor.decide(frame, now, 27, gimbal, false);

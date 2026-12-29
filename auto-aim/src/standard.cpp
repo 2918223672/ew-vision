@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <fcntl.h>
 #include <iostream>
 #include <map>
 #include <opencv2/opencv.hpp>
@@ -7,6 +9,9 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <stdexcept>
 #include <string>
+#include <sys/file.h>
+#include <system_error>
+#include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
 #include "aim_frame_log.hpp"
@@ -118,6 +123,16 @@ try {
   }
   const auto config_path = cli.get<std::string>(0);
   const bool display = cli.has("display");
+
+  // 自启、手动调试和联动采集共用同一相机和指令话题。进程退出时内核释放锁。
+  const auto lock_path = "/tmp/ew-auto-aim-" + std::to_string(::getuid()) + ".lock";
+  const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (lock_fd < 0) throw std::system_error(errno, std::generic_category(), lock_path);
+  if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    if (errno != EWOULDBLOCK) throw std::system_error(errno, std::generic_category(), lock_path);
+    std::cerr << "自瞄已在运行。手动调试前请先停止 ew-auto-aim.service 或已有的 standard。\n";
+    return 75;
+  }
 
   const auto yaml = tools::load(config_path);
   tools::configure_logger(tools::read<std::string>(yaml, "log_directory", "logs"));

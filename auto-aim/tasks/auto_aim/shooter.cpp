@@ -36,17 +36,24 @@ void Shooter::reset()
 
 bool Shooter::shoot(
   const io::Command & command, const auto_aim::Aimer & aimer,
-  const Target * tracked, const Eigen::Vector3d & gimbal_pos)
+  const Target * tracked, const Eigen::Vector3d & gimbal_pos, const char ** reason)
 {
+  // 只记录本帧第一个未通过的条件，字符串常量不依赖下一帧的状态。
+  const auto reject = [reason](const char * why) {
+    if (reason) *reason = why;
+    return false;
+  };
   if (!tracked) {
     reset();
-    return false;
+    return reject("no_target");
   }
   if (target_identity_ != tracked->identity()) {
     reset();
     target_identity_ = tracked->identity();
   }
-  if (!command.control || command.limited() || !auto_fire_) return false;
+  if (!command.control) return reject("no_control");
+  if (command.limited()) return reject("limited");
+  if (!auto_fire_) return reject("auto_fire_off");
 
   const auto & target_state = tracked->ekf_x();
   const auto target_x = target_state[0];
@@ -61,15 +68,15 @@ bool Shooter::shoot(
     tolerance = std::min(
       tolerance, observed_translation_ && spin_moving_tolerance_ > 0 ?
                    spin_moving_tolerance_ : spin_tolerance_);
-  if (
-    aimer.fire_command.control &&
-    std::abs(tools::limit_rad(gimbal_pos[0] - aimer.fire_command.yaw)) < tolerance &&
-    std::abs(tools::limit_rad(gimbal_pos[1] - aimer.fire_command.pitch)) < tolerance &&
-    aimer.debug_aim_point.valid) {
-    return true;
-  }
-
-  return false;
+  if (!aimer.fire_command.control) return reject("no_fire_command");
+  // 保留原有严格小于判断，非有限误差也不能通过。
+  if (!(std::abs(tools::limit_rad(gimbal_pos[0] - aimer.fire_command.yaw)) < tolerance))
+    return reject("yaw_error");
+  if (!(std::abs(tools::limit_rad(gimbal_pos[1] - aimer.fire_command.pitch)) < tolerance))
+    return reject("pitch_error");
+  if (!aimer.debug_aim_point.valid) return reject("invalid_point");
+  if (reason) *reason = "requested";
+  return true;
 }
 
 }  // namespace auto_aim

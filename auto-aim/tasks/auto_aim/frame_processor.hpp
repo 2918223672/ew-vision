@@ -21,6 +21,7 @@ struct FrameResult
   const Target * target = nullptr;  // 借用当前轨迹，有效期到下一次 observe 或 reset。
   io::Command raw_command{}, command{};
   FrameTimings timings;
+  const char * shoot_reason = "not_evaluated";
 };
 
 // 两阶段之间由入口刷新仿真状态或获取实机反馈，保留各自的时钟和安全策略。
@@ -68,7 +69,8 @@ public:
     frame.command = frame.raw_command;
     if (guard) guard(frame.command);
     const auto checked = Clock::now();
-    frame.command.shoot = shooter_.shoot(frame.command, aimer, frame.target, gimbal);
+    frame.command.shoot =
+      shooter_.shoot(frame.command, aimer, frame.target, gimbal, &frame.shoot_reason);
     frame.timings.shoot_ms = milliseconds(Clock::now() - checked);
   }
 

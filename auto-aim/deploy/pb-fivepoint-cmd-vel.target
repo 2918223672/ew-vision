@@ -1,0 +1,4 @@
+[Unit]
+Description=First nonzero cmd_vel during the five-point route
+# 只用于触发已启用的服务，不保留上一轮的激活状态。
+StopWhenUnneeded=yes

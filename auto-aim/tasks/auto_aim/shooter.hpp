@@ -20,7 +20,8 @@ public:
   void reset();
   bool shoot(
     const io::Command & command, const auto_aim::Aimer & aimer,
-    const Target * tracked, const Eigen::Vector3d & gimbal_pos);
+    const Target * tracked, const Eigen::Vector3d & gimbal_pos,
+    const char ** reason = nullptr);
 
 private:
   double judge_distance_;

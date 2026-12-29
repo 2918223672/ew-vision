@@ -103,11 +103,11 @@ inline void log_aim_frame(
     " raw_control={} raw_yaw_deg={:.4f} raw_pitch_deg={:.4f} "
     "out_control={} out_yaw_deg={:.4f} out_pitch_deg={:.4f} "
     "gimbal_yaw_deg={:.4f} gimbal_pitch_deg={:.4f} reason={} "
-    "tx_state={} yaw_limited={} pitch_limited={} out_shoot={}",
+    "tx_state={} yaw_limited={} pitch_limited={} out_shoot={} shoot_reason={}",
     int(raw.control), raw.yaw * deg, raw.pitch * deg, int(out.control), out.yaw * deg,
     out.pitch * deg, gimbal[0] * deg, gimbal[1] * deg,
     reason ? reason : (out.control ? "ok" : "no_command"), int(sent),
-    int(out.yaw_limited), int(out.pitch_limited), int(out.shoot));
+    int(out.yaw_limited), int(out.pitch_limited), int(out.shoot), frame.shoot_reason);
   tools::logger()->trace("{}", fmt::string_view(buffer.data(), buffer.size()));
 }
 }  // namespace auto_aim

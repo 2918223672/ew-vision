@@ -121,6 +121,13 @@ def main(probe, directory):
         for expected in (TRACK, HOLD, LOST):
             assert (VEL, expected) in segment, (expected, segment[-5:])
         expect(pump(0.18, nav=True), VEL, HOLD)
+        # 五点导航中仅有速度时保持。视觉持续明确丢失才提供电控确认巡航所需的连续帧。
+        lost = lambda: command(VisionCommand.LOST)
+        expect(pump(0.08, nav=True, sample=lost), VEL, LOST)
+        cruising = pump(0.22, nav=True, sample=lost)
+        assert len(cruising) >= 30 and all(p == (VEL, LOST) for p in cruising)
+        # 保持导航输入，视觉断流后必须撤销巡航。
+        expect(pump(0.18, nav=True), VEL, HOLD)
         expect(pump(0.18, sample=command), ZERO, TRACK)
         expect(pump(0.18, nav=True, sample=command), VEL, TRACK)
         # Same-frame validation, stale source time, no stale vision after IMU loss.
