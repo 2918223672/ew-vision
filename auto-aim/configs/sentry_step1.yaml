@@ -63,24 +63,24 @@ tracking_test:
   pitch_max_deg: 30.0
   max_acquire_yaw_error_deg: 30.0
   max_yaw_rate_deg_s: 120.0
-  max_pitch_rate_deg_s: 50.0
+  max_pitch_rate_deg_s: 100.0
 
 #####-----aimer参数-----#####
 yaw_offset: 1.5 # degree -2.5  2
 pitch_offset: 0 # degree 2   6.5
 comming_angle: 55 # degree  来板进入候选范围
 leaving_angle: 30 # degree  离开候选范围
-spin_speed_threshold: 2.0 # rad/s，旋转选板的独立门槛
+spin_speed_threshold: 2.5 # rad/s，旋转选板的独立门槛
 spin_center_aim: true # 转速 >= spin_speed_threshold 时瞄旋转中心，板转到正对时才开火
 spin_use_both_heights: true # 中心瞄准时，高低两组装甲板都参与选板
 spin_fire_half_width: 0.10 # m，中心模式下允许开火的横向半宽；0 表示永不开火
 decision_speed: 7 # rad/s，仅用于选择高低速延迟补偿
 high_speed_delay_time: 0.0 # s
-low_speed_delay_time: 0.0 # s planner use this value
+low_speed_delay_time: 0.05 # s planner use this value
 
 #####-----shooter参数-----#####
 first_tolerance: 3 # 近距离射击容差，degree
-second_tolerance: 2 # 远距离射击容差，degree
+second_tolerance: 1.2 # 远距离射击容差，degree
 judge_distance: 2 #距离判断阈值
 auto_fire: true   # true 允许视觉请求自动发射，false 禁止请求。修改后重启生效。
 

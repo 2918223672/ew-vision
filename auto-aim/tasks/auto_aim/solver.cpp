@@ -82,15 +82,52 @@ void Solver::set_R_gimbal2world(const Eigen::Quaterniond & q)
 }
 
 //solvePnP（获得姿态）
-bool Solver::solve(Armor & armor) const
+// 正对附近 ±θ 内 IPPE 两个镜像解的重投影几乎重合：用 EKF 预测朝向在两解中挑选，且不做 yaw 搜索。
+constexpr double FRONT_USE_RAW_RANGE = 40.0 * CV_PI / 180.0;
+
+bool Solver::solve(Armor & armor, const std::vector<Eigen::Vector4d> * predicted) const
 {
   const auto & object_points =
     (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
 
   cv::Vec3d rvec, tvec;
-  bool pnp_ok = cv::solvePnP(
-    object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_IPPE);
+  std::vector<cv::Mat> rvecs, tvecs;
+  bool pnp_ok = cv::solvePnPGeneric(
+                  object_points, armor.points, camera_matrix_, distort_coeffs_, rvecs, tvecs,
+                  false, cv::SOLVEPNP_IPPE) > 0;
+  if (pnp_ok) {
+    std::size_t pick = 0;
+    if (predicted && !predicted->empty() && rvecs.size() >= 2) {
+      auto world_xyz = [&](std::size_t k) {
+        Eigen::Vector3d xyz;
+        cv::cv2eigen(cv::Vec3d(tvecs[k]), xyz);
+        return Eigen::Vector3d(R_gimbal2world_ * (R_camera2gimbal_ * xyz + t_camera2gimbal_));
+      };
+      auto world_yaw = [&](std::size_t k) {
+        cv::Mat rmat;
+        cv::Rodrigues(rvecs[k], rmat);
+        Eigen::Matrix3d R;
+        cv::cv2eigen(rmat, R);
+        return tools::eulers(R_gimbal2world_ * R_camera2gimbal_ * R, 2, 1, 0)[0];
+      };
+      const Eigen::Vector3d xyz0 = world_xyz(0);
+      const double bearing = tools::xyz2ypd(xyz0)[0];
+      const Eigen::Vector4d * nearest = nullptr;
+      for (const auto & p : *predicted)
+        if (!nearest || (p.head(3) - xyz0).norm() < (nearest->head(3) - xyz0).norm())
+          nearest = &p;
+      const double yaw0 = world_yaw(0), yaw1 = world_yaw(1);
+      const bool both_front = std::abs(tools::limit_rad(yaw0 - bearing)) < FRONT_USE_RAW_RANGE &&
+                              std::abs(tools::limit_rad(yaw1 - bearing)) < FRONT_USE_RAW_RANGE;
+      if (
+        both_front && std::isfinite(yaw1) &&
+        std::abs(tools::limit_rad(yaw1 - (*nearest)[3])) <
+          std::abs(tools::limit_rad(yaw0 - (*nearest)[3])))
+        pick = 1;
+    }
+    rvec = cv::Vec3d(rvecs[pick]);
+    tvec = cv::Vec3d(tvecs[pick]);
+  }
   auto finite_pose = [](const cv::Vec3d & rotation, const cv::Vec3d & translation) {
     return std::isfinite(translation[0]) && std::isfinite(translation[1]) &&
            std::isfinite(translation[2]) && std::isfinite(rotation[0]) &&
@@ -195,6 +232,11 @@ std::vector<cv::Point2f> Solver::reproject_armor(
 
 void Solver::optimize_yaw(Armor & armor) const
 {
+  armor.yaw_raw = armor.ypr_in_world[0];
+  // 正对区已在 solve() 里按预测朝向挑过 IPPE 解，直接采用。
+  if (std::abs(tools::limit_rad(armor.yaw_raw - armor.ypd_in_world[0])) < FRONT_USE_RAW_RANGE)
+    return;
+
   Eigen::Vector3d gimbal_ypr = tools::eulers(R_gimbal2world_, 2, 1, 0);
 
   constexpr double SEARCH_RANGE = 140;  // degree

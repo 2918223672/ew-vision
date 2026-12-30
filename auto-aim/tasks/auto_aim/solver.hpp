@@ -25,7 +25,8 @@ public:
     const std::vector<double> & R_camera2gimbal, const std::vector<double> & t_camera2gimbal);
   void set_R_gimbal2imubody(const Eigen::Matrix3d & rotation);
 
-  bool solve(Armor & armor) const;
+  // predicted: 上一帧 EKF 推到当前时刻的各装甲板 (x,y,z,yaw)，用于在正对区挑选 IPPE 的两个镜像解。
+  bool solve(Armor & armor, const std::vector<Eigen::Vector4d> * predicted = nullptr) const;
 
   std::vector<cv::Point2f> reproject_armor(
     const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name) const;

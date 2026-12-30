@@ -22,6 +22,7 @@ struct PlateMatch
     distance_m(armor.ypd_in_world[2]),
     bearing_rad(armor.ypd_in_world[0]),
     face_rad(armor.ypr_in_world[0]),
+    face_raw_rad(armor.yaw_raw),
     nis(innovation_nis)
   {
   }
@@ -31,6 +32,7 @@ struct PlateMatch
   double distance_m;
   double bearing_rad;  // 从世界坐标原点看向装甲板的方位
   double face_rad;     // 解算出的装甲板朝向
+  double face_raw_rad; // IPPE 原始朝向，optimize_yaw 之前的值
   double nis;          // 建轨时还没有创新量，记为 -1
   double face_variance_scale = 1.0;  // 本次更新使用的朝向观测方差倍率
 };

@@ -277,8 +277,7 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   std::vector<std::reference_wrapper<const Armor>> observations;
   observations.reserve(armors.size());
   bool visually_consistent = false;
-  const auto predicted_armors = max_coast_image_error_px_ > 0 ? target_.armor_xyza_list() :
-    std::vector<Eigen::Vector4d>{};
+  const auto predicted_armors = target_.armor_xyza_list();
   for (auto & armor : armors) {
     if (armor.name != target_.name || armor.type != target_.armor_type) continue;
 
@@ -296,7 +295,8 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
     }
 
     ++debug_.candidates;
-    if (solver_.solve(armor) && valid_observation(armor)) observations.emplace_back(armor);
+    if (solver_.solve(armor, &predicted_armors) && valid_observation(armor))
+      observations.emplace_back(armor);
   }
 
   debug_.valid = observations.size();

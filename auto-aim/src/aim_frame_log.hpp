@@ -70,6 +70,7 @@ inline void log_aim_frame(
     values("obs_dist_m", &PlateMatch::distance_m);
     values("obs_bearing_deg", &PlateMatch::bearing_rad, deg);
     values("obs_face_deg", &PlateMatch::face_rad, deg);
+    values("obs_yaw_raw_deg", &PlateMatch::face_raw_rad, deg);
     values("obs_nis", &PlateMatch::nis);
     values("obs_face_var_scale", &PlateMatch::face_variance_scale);
   }
